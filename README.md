@@ -59,4 +59,5 @@ reach the network.
 `S3SyncManager` uploads pending writes and new files and downloads missing ones. A
 local file is deleted only after it was synced earlier and then removed from the
 bucket. Copies of queued writes are stored under `_pending_writes/` and are never
-downloaded.
+downloaded; copies that earlier versions left at the top of the bucket are
+skipped.

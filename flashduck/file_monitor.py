@@ -28,8 +28,10 @@ class FileMonitor:
         self._stop_event = threading.Event()
         self._last_file_list: Set[str] = set()
         self._cache_update_callbacks: List[Callable] = []
-        # Tables that the last load could not read completely.
+        # Tables that the last load could not read completely, and whether
+        # the load as a whole failed.
         self.failed_tables: Set[str] = set()
+        self.load_failed = False
         
         # Ensure DB root directory exists
         Path(config.db_root).mkdir(parents=True, exist_ok=True)
@@ -80,6 +82,7 @@ class FileMonitor:
 
     def _load_and_cache_data(self) -> bool:
         self.failed_tables = set()
+        self.load_failed = False
         try:
             db_path = Path(self.config.db_root)
             if not db_path.exists():
@@ -187,6 +190,7 @@ class FileMonitor:
             
         except Exception as e:
             self.logger.error(f"Failed to load and cache data: {e}")
+            self.load_failed = True
             return False
 
     def _resolve_primary_key(self, table_name: str, df: pd.DataFrame) -> Optional[Any]:

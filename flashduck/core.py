@@ -210,7 +210,7 @@ class FlashDuckEngine:
     def _load_table(self, table: str, outcome: str) -> None:
         """Reload from disk and refuse to go on if part of ``table`` is unreadable."""
         self.file_monitor.load_and_cache_data()
-        if table in self.file_monitor.failed_tables:
+        if self.file_monitor.load_failed or table in self.file_monitor.failed_tables:
             raise RuntimeError(f"{outcome}: table '{table}' could not be read completely")
 
     def _key_columns(self, current: Optional[pd.DataFrame], data: Dict[str, Any]) -> List[str]:
