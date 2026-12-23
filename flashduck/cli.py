@@ -68,6 +68,7 @@ def sql(ctx, query, output_format):
     
     try:
         engine = FlashDuckEngine(config)
+        engine.force_refresh()
         result = engine.sql(query)
         
         if not result['success']:
@@ -104,6 +105,7 @@ def status(ctx):
     
     try:
         engine = FlashDuckEngine(config)
+        engine.force_refresh()
         status = engine.get_status()
         
         # Format status output
@@ -228,6 +230,7 @@ def sample(ctx):
     
     try:
         engine = FlashDuckEngine(config)
+        engine.force_refresh()
         result = engine.get_sample_data(10)
         
         if not result['success']:
@@ -255,6 +258,7 @@ def export(ctx):
     
     try:
         engine = FlashDuckEngine(config)
+        engine.force_refresh()
         success = engine.write_parquet()
         
         if success:

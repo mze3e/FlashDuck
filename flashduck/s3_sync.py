@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Any, Dict, List, Set, Optional
 
@@ -15,9 +16,12 @@ class S3SyncManager(SyncBase):
     """Synchronize local files with an S3 bucket.
 
     This implementation performs a one-shot synchronization when ``start``
-    is called. It uploads files from the ``pending_writes_dir`` to the
-    configured bucket, downloads any objects present in S3 but missing
-    locally, and removes local files that no longer exist in the bucket.
+    is called. It uploads pending writes and new local files, and downloads
+    objects that are missing locally.
+
+    A local file is deleted only if an earlier sync saw it in the bucket and it
+    has since been removed there. The keys seen are recorded in a manifest
+    inside ``db_root``.
     """
 
     def __init__(self, config: Config) -> None:
@@ -56,11 +60,27 @@ class S3SyncManager(SyncBase):
         if not bucket:
             raise ValueError("s3_bucket must be configured")
 
-        s3_objects = set(self._list_bucket_objects(bucket))
+        remote = set(self._list_bucket_objects(bucket))
+        previous = self._read_manifest(bucket)
         uploaded = self._upload_pending(bucket)
-        local_files = self._list_local_files()
-        downloaded = self._download_missing(bucket, s3_objects, local_files)
-        deleted = self._delete_stale(local_files, s3_objects)
+        remote.update(uploaded)
+
+        local = self._list_local_files()
+        # Decided before any upload: an empty bucket is more likely wiped or new
+        # than emptied on purpose, so nothing is deleted locally.
+        may_delete = bool(remote)
+        deleted: List[str] = []
+        for rel in sorted(local - remote):
+            if rel in previous and may_delete:
+                self._delete_local(rel)
+                deleted.append(rel)
+            else:
+                self._upload_file(bucket, self._local_path(rel), rel)
+                uploaded.append(rel)
+                remote.add(rel)
+
+        downloaded = self._download_missing(bucket, remote, local)
+        self._write_manifest(bucket, remote)
         self._upload_info = {"uploaded": uploaded}
         self._download_info = {"downloaded": downloaded, "deleted": deleted}
 
@@ -81,66 +101,84 @@ class S3SyncManager(SyncBase):
                 break
         return keys
 
+    def _local_path(self, key: str) -> str:
+        """Map an object key to a path, refusing keys that leave ``db_root``."""
+        base = os.path.abspath(self.config.db_root)
+        path = os.path.abspath(os.path.join(base, key))
+        if os.path.commonpath([base, path]) != base:
+            raise ValueError(f"Unsafe object key: {key!r}")
+        return path
+
+    def _upload_file(self, bucket: str, path: str, key: str) -> None:
+        with open(path, "rb") as f:
+            self.s3.put_object(Bucket=bucket, Key=key, Body=f)
+
     def _upload_pending(self, bucket: str) -> List[str]:
+        """Upload pending writes, removing each only after it is stored."""
         uploaded: List[str] = []
         pending_dir = self.config.pending_writes_dir
         if not pending_dir or not os.path.isdir(pending_dir):
             return uploaded
         for root, _, files in os.walk(pending_dir):
             for name in files:
-                local_path = os.path.join(root, name)
-                key = os.path.relpath(local_path, pending_dir)
-                with open(local_path, "rb") as f:
-                    self.s3.put_object(Bucket=bucket, Key=key, Body=f)
+                path = os.path.join(root, name)
+                key = os.path.relpath(path, pending_dir).replace(os.sep, "/")
+                self._upload_file(bucket, path, key)
+                os.remove(path)
                 uploaded.append(key)
         return uploaded
 
     def _list_local_files(self) -> Set[str]:
-        """List relative file paths in db_root excluding pending writes."""
+        """List object keys for files in db_root, excluding pending writes."""
         local: Set[str] = set()
         base = self.config.db_root
-        pending_dir = self.config.pending_writes_dir
-        pending_rel: Optional[str] = None
-        if pending_dir:
-            try:
-                pending_rel = os.path.relpath(pending_dir, base)
-            except ValueError:
-                pending_rel = None
-        for root, _, files in os.walk(base):
+        pending = os.path.abspath(self.config.pending_writes_dir or "")
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if os.path.abspath(os.path.join(root, d)) != pending]
             for name in files:
-                full = os.path.join(root, name)
-                rel = os.path.relpath(full, base)
-                if pending_rel and rel.startswith(pending_rel):
+                if name.startswith(".") or name.endswith((".tmp", ".lock")):
                     continue
-                local.add(rel)
+                rel = os.path.relpath(os.path.join(root, name), base)
+                local.add(rel.replace(os.sep, "/"))
         return local
 
     def _download_missing(
-        self, bucket: str, s3_objects: Set[str], local_files: Set[str]
+        self, bucket: str, remote: Set[str], local_files: Set[str]
     ) -> List[str]:
         downloaded: List[str] = []
-        base = self.config.db_root
-        for key in s3_objects:
-            if key in local_files:
+        for key in sorted(remote - local_files):
+            name = key.rsplit("/", 1)[-1]
+            if not name or name.startswith("."):
                 continue
-            dest = os.path.join(base, key)
+            dest = self._local_path(key)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            obj = self.s3.get_object(Bucket=bucket, Key=key)
-            body = obj["Body"].read()
-            with open(dest, "wb") as f:
+            body = self.s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+            tmp = os.path.join(os.path.dirname(dest), f".tmp_{name}")
+            with open(tmp, "wb") as f:
                 f.write(body)
+            os.replace(tmp, dest)
             downloaded.append(key)
         return downloaded
 
-    def _delete_stale(
-        self, local_files: Set[str], s3_objects: Set[str]
-    ) -> List[str]:
-        deleted: List[str] = []
-        base = self.config.db_root
-        for rel in local_files - s3_objects:
-            try:
-                os.remove(os.path.join(base, rel))
-                deleted.append(rel)
-            except FileNotFoundError:
-                pass
-        return deleted
+    def _delete_local(self, key: str) -> None:
+        try:
+            os.remove(self._local_path(key))
+        except FileNotFoundError:
+            pass
+
+    def _manifest_path(self) -> str:
+        return os.path.join(self.config.db_root, ".flashduck_s3_manifest.json")
+
+    def _read_manifest(self, bucket: str) -> Set[str]:
+        try:
+            with open(self._manifest_path(), "r", encoding="utf-8") as f:
+                return set(json.load(f).get(bucket, []))
+        except (OSError, ValueError):
+            return set()
+
+    def _write_manifest(self, bucket: str, keys: Set[str]) -> None:
+        os.makedirs(self.config.db_root, exist_ok=True)
+        tmp = self._manifest_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({bucket: sorted(keys)}, f)
+        os.replace(tmp, self._manifest_path())

@@ -1,28 +1,24 @@
-import ast
-from pathlib import Path
-
 import pytest
 
-# Extract the validate_sql_readonly function definition from the source file
-# without importing its module (which requires heavy optional dependencies).
-source_path = Path(__file__).resolve().parent.parent / "flashduck" / "utils.py"
-source = source_path.read_text()
-module = ast.parse(source)
-func_node = next(
-    node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "validate_sql_readonly"
+from flashduck.utils import validate_sql_readonly
+
+
+@pytest.mark.parametrize("sql", ["SELECT 1", "WITH a AS (SELECT 1) SELECT * FROM a", "select updated_at from t"])
+def test_validate_sql_readonly_allows_select(sql):
+    assert validate_sql_readonly(sql) is None
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DELETE FROM t",
+        "SELECT 1; ATTACH 'x.db'",
+        "COPY (SELECT 1) TO 'x.csv'",
+        "SET enable_external_access = true",
+        "INSTALL httpfs",
+        "PRAGMA database_list; DROP TABLE t",
+    ],
 )
-func_code = ast.get_source_segment(source, func_node)
-namespace = {}
-exec(func_code, namespace)
-validate_sql_readonly = namespace["validate_sql_readonly"]
-
-
-def test_validate_sql_readonly_allows_select():
-    """SELECT statements should be allowed."""
-    assert validate_sql_readonly("SELECT 1") is None
-
-
-def test_validate_sql_readonly_rejects_delete():
-    """DELETE statements should raise an error."""
+def test_validate_sql_readonly_rejects_writes(sql):
     with pytest.raises(ValueError):
-        validate_sql_readonly("DELETE FROM t")
+        validate_sql_readonly(sql)

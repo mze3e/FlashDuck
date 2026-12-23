@@ -55,8 +55,9 @@ def test_s3_sync_cycle(tmp_path, fake_s3):
 
     # create pending upload
     (pending / "upload.txt").write_text("upload data")
-    # create stale file that should be deleted
+    # a file synced earlier and since removed from the bucket
     (db_root / "stale.txt").write_text("stale")
+    (db_root / ".flashduck_s3_manifest.json").write_text('{"bucket": ["stale.txt"]}')
 
     config = Config(
         db_root=str(db_root),

@@ -4,11 +4,13 @@ File system monitoring for FlashDuck
 
 import os
 import time
+import uuid
 import logging
 import threading
 import json
 from typing import Set, List, Dict, Any, Callable, Optional
 from pathlib import Path
+from datetime import datetime
 import pandas as pd
 from .config import Config
 from .cache import CacheManager
@@ -57,7 +59,7 @@ class FileMonitor:
                 pattern = "*.json"
                 
             for file_path in db_path.glob(pattern):
-                if file_path.is_file():
+                if file_path.is_file() and not file_path.name.startswith("."):
                     files.add(file_path.name)
             
             return files
@@ -68,6 +70,10 @@ class FileMonitor:
     
     def load_and_cache_data(self) -> bool:
         """Load data from partitioned files and update cache with deduplication"""
+        with self.cache_manager.lock:
+            return self._load_and_cache_data()
+
+    def _load_and_cache_data(self) -> bool:
         try:
             db_path = Path(self.config.db_root)
             if not db_path.exists():
@@ -76,10 +82,10 @@ class FileMonitor:
             
             # Get data files based on format
             if self.config.file_format == "parquet":
-                data_files = list(db_path.glob("*.parquet"))
+                data_files = [p for p in db_path.glob("*.parquet") if not p.name.startswith(".")]
                 file_type = "Parquet"
             else:
-                data_files = list(db_path.glob("*.json"))
+                data_files = [p for p in db_path.glob("*.json") if not p.name.startswith(".")]
                 file_type = "JSON"
             
             if not data_files:
@@ -120,7 +126,9 @@ class FileMonitor:
                             if '_modified_time' not in df.columns:
                                 df['_modified_time'] = file_path.stat().st_mtime
 
-                            dataframes.append(df)
+                            # Nullable types keep integers as integers when
+                            # partitions do not all have the same columns.
+                            dataframes.append(df.drop(columns=['rn'], errors='ignore').convert_dtypes())
 
                     if dataframes:
                         # Combine all partitions for this table
@@ -134,8 +142,12 @@ class FileMonitor:
                             combined_df, table_name, primary_key
                         )
 
-                        # Store ranked view/table in DuckDB cache
-                        self.cache_manager.store_ranked_table(table_name, combined_df, primary_key)
+                        # Drop rows whose latest version is a delete marker
+                        if '_deleted' in combined_df.columns:
+                            deleted = combined_df['_deleted'].fillna(False).astype(bool)
+                            combined_df = combined_df[~deleted].drop(columns=['_deleted'])
+
+                        self.cache_manager.store_table_snapshot(table_name, combined_df)
 
                         total_rows += len(combined_df)
                         tables_loaded += 1
@@ -200,33 +212,6 @@ class FileMonitor:
             self.logger.error(f"Failed to load file {file_path}: {e}")
             return None
     
-    def _extract_latest_records(
-        self, df: pd.DataFrame, table_name: str, primary_key: Optional[Any]
-    ) -> pd.DataFrame:
-        """Extract latest records based on primary key"""
-        try:
-            pk_cols = (
-                list(primary_key)
-                if isinstance(primary_key, (list, tuple))
-                else ([primary_key] if primary_key else [])
-            )
-            if not pk_cols or any(col not in df.columns for col in pk_cols):
-                # No primary key defined or columns don't exist, return as-is
-                return df
-
-            # Sort by modification time and keep latest record for each primary key combination
-            df_sorted = df.sort_values('_modified_time', ascending=False)
-            latest_df = df_sorted.drop_duplicates(subset=pk_cols, keep='first')
-
-            self.logger.debug(
-                f"Table '{table_name}': {len(df)} total records, {len(latest_df)} latest records by key '{primary_key}'"
-            )
-            return latest_df
-
-        except Exception as e:
-            self.logger.error(f"Failed to extract latest records for table '{table_name}': {e}")
-            return df
-
     def _extract_latest_records_from_partitions(
         self, df: pd.DataFrame, table_name: str, primary_key: Optional[Any]
     ) -> pd.DataFrame:
@@ -242,7 +227,7 @@ class FileMonitor:
                 return df
 
             # Use ranking approach: sort by _modified_time descending, then drop duplicates to keep latest
-            df_sorted = df.sort_values('_modified_time', ascending=False)
+            df_sorted = df.sort_values('_modified_time', ascending=False, kind='stable')
             latest_df = df_sorted.drop_duplicates(subset=pk_cols, keep='first')
 
             dropped_count = len(df) - len(latest_df)
@@ -348,49 +333,44 @@ class FileMonitor:
                 "error": str(e)
             }
     
+    def write_partition(self, table_name: str, df: pd.DataFrame) -> str:
+        """Write rows to a new partition file and return its path."""
+        db_path = Path(self.config.db_root)
+        db_path.mkdir(parents=True, exist_ok=True)
+
+        df = df.copy()
+        df['_modified_time'] = time.time()
+
+        extension = "parquet" if self.config.file_format == "parquet" else "json"
+        stamp = datetime.now().strftime("%Y-%m-%d-%H-%M-%S-%f")
+        # The random suffix stops two writers from overwriting each other.
+        file_path = db_path / f"{table_name}_partition_{stamp}-{uuid.uuid4().hex[:8]}.{extension}"
+        tmp_path = file_path.with_name(f".tmp_{file_path.name}")
+        if extension == "parquet":
+            compression = None if self.config.parquet_compression == "none" else self.config.parquet_compression
+            df.to_parquet(tmp_path, compression=compression, index=False)
+        else:
+            df.to_json(tmp_path, orient='records', date_format='iso')
+        os.replace(tmp_path, file_path)
+        return str(file_path)
+
     def create_table_update(self, table_name: str, records: List[Dict[str, Any]]) -> bool:
         """Create/update table with new records using partitioned files"""
         try:
-            db_path = Path(self.config.db_root)
-            db_path.mkdir(parents=True, exist_ok=True)
-            
-            # Convert records to DataFrame
             df = pd.DataFrame(records)
-            
+
             if df.empty:
                 self.logger.warning(f"No records to update for table '{table_name}'")
                 return False
-            
-            # Add timestamp for tracking latest records
-            import time
-            from datetime import datetime
-            current_time = time.time()
-            df['_modified_time'] = current_time
-            
-            # Create partitioned filename with timestamp
-            timestamp_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S-%f")[:-3]  # Remove last 3 microsecond digits
-            partition_filename = f"{table_name}_partition_{timestamp_str}.parquet"
-            
-            # Write as Parquet or JSON based on configuration
-            if self.config.file_format == "parquet":
-                file_path = db_path / partition_filename
-                df.to_parquet(file_path, compression=self.config.parquet_compression, index=False)
-            else:
-                # For JSON, still use partitioned approach
-                partition_filename = f"{table_name}_partition_{timestamp_str}.json"
-                file_path = db_path / partition_filename
-                records_dict = df.drop(columns=['_modified_time']).to_dict('records')
-                import json
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(records_dict, f, indent=2)
-            
-            self.logger.info(f"Created partition file '{partition_filename}' with {len(records)} records")
-            
+
+            path = self.write_partition(table_name, df)
+            self.logger.info(f"Created partition file '{path}' with {len(records)} records")
+
             # Trigger reload to refresh cache with deduplication
             self.load_and_cache_data()
-            
+
             return True
-            
+
         except Exception as e:
             self.logger.error(f"Failed to create partition for table '{table_name}': {e}")
             return False

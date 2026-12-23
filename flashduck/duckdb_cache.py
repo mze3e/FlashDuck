@@ -1,7 +1,9 @@
 import os
 import json
 import time
+import uuid
 import logging
+import threading
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
@@ -9,6 +11,7 @@ import duckdb
 import pandas as pd
 
 from .config import Config
+from .utils import quote_identifier
 
 
 class DuckDBCache:
@@ -18,15 +21,28 @@ class DuckDBCache:
         self.config = config
         # Use an in-memory DuckDB instance instead of a file-based database
         self.conn = duckdb.connect()
+        # Queries run on this database, so SQL must not reach files or the network.
+        # Serialises reloads and writes between threads.
+        self.lock = threading.RLock()
+        self._run("SET enable_external_access = false")
+        self._run("SET lock_configuration = true")
         self.logger = logging.getLogger(__name__)
         self._init_metadata_table()
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+    def _run(self, sql: str, params: Optional[List[Any]] = None) -> List[tuple]:
+        """Run a statement on the shared connection and read its whole result.
+
+        DuckDB refuses further work on a connection with an unread result.
+        """
+        with self.lock:
+            return self.conn.execute(sql, params).fetchall()
+
     def _init_metadata_table(self) -> None:
         """Ensure metadata table exists."""
-        self.conn.execute(
+        self._run(
             """
             CREATE TABLE IF NOT EXISTS metadata (
                 table_name TEXT PRIMARY KEY,
@@ -39,54 +55,22 @@ class DuckDBCache:
 
     def _update_metadata(self, table_name: str) -> None:
         """Update metadata for a specific table."""
-        row_count = self.conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
-        columns = [c[1] for c in self.conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()]
-        self.conn.execute(
+        table = quote_identifier(table_name)
+        row_count = self._run(f"SELECT COUNT(*) FROM {table}")[0][0]
+        columns = [c[0] for c in self._run(f"DESCRIBE {table}")]
+        self._run(
             "INSERT OR REPLACE INTO metadata VALUES (?, ?, ?, ?)",
-            [
-                table_name,
-                row_count,
-                json.dumps(columns),
-                datetime.utcnow(),
-            ],
+            [table_name, row_count, json.dumps(columns), datetime.utcnow()],
         )
 
     def _write_pending(self, table_name: str, df: pd.DataFrame, op: str) -> str:
         """Write changed rows to the configured pending_writes_dir as Parquet."""
         pending_dir = self.config.pending_writes_dir
         os.makedirs(pending_dir, exist_ok=True)
-        filename = f"{table_name}_{int(time.time()*1000)}_{op}.parquet"
+        filename = f"{table_name}_{time.time_ns()}_{uuid.uuid4().hex[:8]}_{op}.parquet"
         path = os.path.join(pending_dir, filename)
         df.to_parquet(path, index=False)
         return path
-
-    def _resolve_pk(
-        self, table_name: str, df: Optional[pd.DataFrame] = None
-    ) -> Optional[str]:
-        """Resolve primary key using config or schema inspection."""
-        pk = self.config.table_primary_keys.get(table_name)
-        if isinstance(pk, (list, tuple)):
-            pk = pk[0] if pk else None
-        if pk:
-            return pk
-        columns: List[str] = []
-        if df is not None:
-            columns = df.columns.tolist()
-        else:
-            try:
-                columns = [
-                    c[1]
-                    for c in self.conn.execute(
-                        f"PRAGMA table_info('{table_name}')"
-                    ).fetchall()
-                ]
-            except Exception:
-                pass
-        if 'id' in columns:
-            return 'id'
-        if 'key' in columns:
-            return 'key'
-        return None
 
     # ------------------------------------------------------------------
     # Pending writes helpers
@@ -119,91 +103,60 @@ class DuckDBCache:
         upload_fn: Optional[Callable[[str], None]] = None,
         purge: bool = True,
     ) -> List[str]:
-        """Optionally upload and purge pending write files"""
-        files = self.list_pending_writes()
-        for path in files:
+        """Upload and purge pending write files.
+
+        A file whose upload fails is kept so that it can be retried. Returns
+        the files that were handled successfully.
+        """
+        handled: List[str] = []
+        for path in self.list_pending_writes():
             if upload_fn:
                 try:
                     upload_fn(path)
                 except Exception as e:
                     self.logger.error(f"Upload failed for {path}: {e}")
-        if purge:
-            self.purge_pending_writes()
-        return files
+                    continue
+            handled.append(path)
+            if purge:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+        return handled
 
     # ------------------------------------------------------------------
     # Snapshot operations
     # ------------------------------------------------------------------
     def store_table_snapshot(self, table_name: str, df: pd.DataFrame) -> None:
         """Persist entire table snapshot into DuckDB."""
-        self.conn.register("_df", df)
-        self.conn.execute(f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM _df")
-        self.conn.unregister("_df")
-        self._update_metadata(table_name)
-        self.logger.info(
-            "Stored table '%s': %d rows, %d columns",
-            table_name,
-            len(df),
-            len(df.columns),
-        )
-
-    def store_ranked_table(
-        self, table_name: str, df: pd.DataFrame, primary_key: Optional[Any] = None
-    ) -> None:
-        """Store table and create ranked view ordered by _modified_time.
-
-        Supports both single and composite primary keys.
-        """
-        raw_table = f"{table_name}__raw"
-        self.conn.register("_df", df)
-        self.conn.execute(f"CREATE OR REPLACE TABLE {raw_table} AS SELECT * FROM _df")
-        self.conn.unregister("_df")
-
-        pk_cols: List[str] = []
-        if isinstance(primary_key, (list, tuple)):
-            pk_cols = [col for col in primary_key if col in df.columns]
-        elif isinstance(primary_key, str) and primary_key in df.columns:
-            pk_cols = [primary_key]
-
-        if pk_cols and "_modified_time" in df.columns:
-            partition_by = ", ".join(pk_cols)
-            self.conn.execute(
-                f"""
-                CREATE OR REPLACE VIEW {table_name} AS
-                SELECT * FROM (
-                    SELECT *,
-                           ROW_NUMBER() OVER (PARTITION BY {partition_by} ORDER BY _modified_time DESC) AS rn
-                    FROM {raw_table}
-                ) WHERE rn = 1
-                """
+        with self.lock:
+            self.conn.register("_df", df)
+            self._run(
+                f"CREATE OR REPLACE TABLE {quote_identifier(table_name)} AS SELECT * FROM _df"
             )
-        else:
-            # If primary key or _modified_time missing, expose raw table directly
-            self.conn.execute(
-                f"CREATE OR REPLACE VIEW {table_name} AS SELECT * FROM {raw_table}"
-            )
-
-        self._update_metadata(table_name)
+            self.conn.unregister("_df")
+            self._update_metadata(table_name)
         self.logger.info(
-            "Stored ranked table '%s': %d rows, %d columns",
-            table_name,
-            len(df),
-            len(df.columns),
+            "Stored table '%s': %d rows, %d columns", table_name, len(df), len(df.columns)
         )
 
     def remove_table(self, table_name: str) -> None:
-        """Drop view/table and remove metadata for a table."""
-        raw_table = f"{table_name}__raw"
-        self.conn.execute(f"DROP VIEW IF EXISTS {table_name}")
-        self.conn.execute(f"DROP TABLE IF EXISTS {raw_table}")
-        self.conn.execute("DELETE FROM metadata WHERE table_name = ?", [table_name])
+        """Drop a table and remove its metadata."""
+        with self.lock:
+            self._run(f"DROP TABLE IF EXISTS {quote_identifier(table_name)}")
+            self._run("DELETE FROM metadata WHERE table_name = ?", [table_name])
+
+    def cursor(self) -> duckdb.DuckDBPyConnection:
+        """Return a separate connection to the cache for one query."""
+        with self.lock:
+            return self.conn.cursor()
 
     def store_snapshot(self, df: pd.DataFrame) -> None:
         self.store_table_snapshot(self.config.table_name, df)
 
     def load_table_snapshot(self, table_name: str) -> Optional[pd.DataFrame]:
         try:
-            return self.conn.execute(f"SELECT * FROM {table_name}").fetchdf()
+            return self.cursor().execute(f"SELECT * FROM {quote_identifier(table_name)}").fetchdf()
         except Exception:
             return None
 
@@ -211,14 +164,15 @@ class DuckDBCache:
         return self.load_table_snapshot(self.config.table_name)
 
     def get_table_names(self) -> List[str]:
-        rows = self.conn.execute("SELECT table_name FROM metadata").fetchall()
+        rows = self._run("SELECT table_name FROM metadata")
         return [r[0] for r in rows]
 
     def get_table_info(self, table_name: str) -> Dict[str, Any]:
-        row = self.conn.execute(
+        found = self._run(
             "SELECT row_count, columns, last_refresh FROM metadata WHERE table_name = ?",
             [table_name],
-        ).fetchone()
+        )
+        row = found[0] if found else None
         if not row:
             return {}
         return {
@@ -238,52 +192,13 @@ class DuckDBCache:
 
     def clear_cache(self) -> None:
         for name in self.get_table_names():
-            raw_table = f"{name}__raw"
-            self.conn.execute(f"DROP VIEW IF EXISTS {name}")
-            self.conn.execute(f"DROP TABLE IF EXISTS {raw_table}")
-        self.conn.execute("DELETE FROM metadata")
+            self.remove_table(name)
         self.logger.info("Cache cleared")
-
-    # ------------------------------------------------------------------
-    # Change queue operations
-    # ------------------------------------------------------------------
-    def enqueue_upsert(self, record_id: Any, data: Dict[str, Any]) -> str:
-        table_name = self.config.table_name
-        df = pd.DataFrame([data])
-        pk = self._resolve_pk(table_name, df)
-        if not pk:
-            raise ValueError(f"Cannot determine primary key for table '{table_name}'")
-        if pk not in df.columns:
-            df[pk] = record_id
-        record_id = df[pk].iloc[0]
-
-        # Delete existing and insert new
-        self.conn.execute(f"DELETE FROM {table_name} WHERE {pk} = ?", [record_id])
-        self.conn.register("_temp", df)
-        self.conn.execute(f"INSERT INTO {table_name} SELECT * FROM _temp")
-        self.conn.unregister("_temp")
-
-        self._update_metadata(table_name)
-        path = self._write_pending(table_name, df, "upsert")
-        self.logger.info("Upserted id %s into %s", record_id, table_name)
-        return path
-
-    def enqueue_delete(self, record_id: Any) -> str:
-        table_name = self.config.table_name
-        pk = self._resolve_pk(table_name)
-        if not pk:
-            raise ValueError(f"Cannot determine primary key for table '{table_name}'")
-        self.conn.execute(f"DELETE FROM {table_name} WHERE {pk} = ?", [record_id])
-        self._update_metadata(table_name)
-        df = pd.DataFrame([{pk: record_id}])
-        path = self._write_pending(table_name, df, "delete")
-        self.logger.info("Deleted id %s from %s", record_id, table_name)
-        return path
 
     # ------------------------------------------------------------------
     def is_connected(self) -> bool:
         try:
-            self.conn.execute("SELECT 1")
+            self._run("SELECT 1")
             return True
         except Exception:
             return False
