@@ -138,6 +138,10 @@ class FileMonitor:
                             # partitions do not all have the same columns.
                             dataframes.append(df.drop(columns=['rn'], errors='ignore').convert_dtypes())
 
+                    if table_name in self.failed_tables:
+                        # A partial table would be queried and exported as if whole.
+                        continue
+
                     if dataframes:
                         # Combine all partitions for this table
                         combined_df = pd.concat(dataframes, ignore_index=True)

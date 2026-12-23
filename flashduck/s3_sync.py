@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Dict, List, Set, Optional
 
 import boto3
@@ -15,6 +16,9 @@ from .config import Config
 # Copies of queued writes go under this prefix. They are never downloaded: the
 # same rows are already in the partition files.
 PENDING_PREFIX = "_pending_writes/"
+
+# Earlier versions put those copies at the top of the bucket. Skip them too.
+OLD_QUEUE_KEY = re.compile(r"^[^/]+_(\d{13}|\d{19}_[0-9a-f]{8})_(upsert|delete)\.parquet$")
 
 
 class S3SyncManager(SyncBase):
@@ -159,7 +163,7 @@ class S3SyncManager(SyncBase):
         downloaded: List[str] = []
         for key in sorted(remote - local_files):
             name = key.rsplit("/", 1)[-1]
-            if not name or name.startswith("."):
+            if not name or name.startswith(".") or OLD_QUEUE_KEY.match(key):
                 continue
             dest = self._local_path(key)
             os.makedirs(os.path.dirname(dest), exist_ok=True)

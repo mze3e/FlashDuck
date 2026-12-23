@@ -248,3 +248,39 @@ def test_direct_query_reports_a_bad_directory(seeded):
         "SELECT 1", str(seeded / "users.parquet")
     )
     assert not result["success"] and result["error"]
+
+
+def test_old_queue_objects_are_not_restored_as_tables(tmp_path, fake_s3):  # noqa: F811
+    for name in ("users_1755775554427_upsert.parquet",
+                 "users_1798047582159770908_f254d3e1_delete.parquet"):
+        fake_s3.objects[name] = b"old queue copy"
+    fake_s3.objects["users.parquet"] = b"table"
+    s3_manager(tmp_path).sync_once()
+    assert [p.name for p in tmp_path.glob("*.parquet")] == ["users.parquet"]
+    assert len(fake_s3.objects) == 3  # left in the bucket
+
+
+def test_partial_load_does_not_overwrite_the_export(seeded):
+    engine = make_engine(seeded)
+    engine.force_refresh()
+    export = seeded / "consolidated" / "users.parquet"
+    before = export.read_bytes()
+    pd.DataFrame({"id": [3], "name": ["Cy"], "age": [5]}).to_parquet(
+        seeded / "users_partition_new.parquet", index=False)
+    (seeded / "users_partition_bad.parquet").write_bytes(b"not parquet")
+    assert engine.force_refresh() is False
+    engine.write_parquet()
+    assert export.read_bytes() == before
+
+
+def test_write_stops_when_the_whole_load_fails(seeded, monkeypatch):
+    engine = make_engine(seeded)
+    engine.force_refresh()
+
+    def fail():
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(engine.cache_manager, "get_table_names", fail)
+    with pytest.raises(RuntimeError, match="users"):
+        engine.enqueue_upsert(1, {"name": "Anne"})
+    assert not list(seeded.glob("users_partition_*"))
