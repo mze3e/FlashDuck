@@ -284,3 +284,13 @@ def test_write_stops_when_the_whole_load_fails(seeded, monkeypatch):
     with pytest.raises(RuntimeError, match="users"):
         engine.enqueue_upsert(1, {"name": "Anne"})
     assert not list(seeded.glob("users_partition_*"))
+
+
+def test_write_stops_when_the_data_directory_disappears(seeded):
+    engine = make_engine(seeded)
+    engine.force_refresh()
+    moved = seeded.parent / (seeded.name + "_moved")
+    seeded.rename(moved)
+    with pytest.raises(RuntimeError, match="users"):
+        engine.enqueue_upsert(1, {"name": "Anne"})
+    assert not seeded.exists()

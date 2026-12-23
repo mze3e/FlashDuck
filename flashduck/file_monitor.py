@@ -86,8 +86,10 @@ class FileMonitor:
         try:
             db_path = Path(self.config.db_root)
             if not db_path.exists():
-                self.logger.warning("Database directory not found")
-                return True
+                # It was created at start-up, so it has been moved or unmounted.
+                self.logger.error("Database directory not found")
+                self.load_failed = True
+                return False
             
             # Get data files based on format
             if self.config.file_format == "parquet":
