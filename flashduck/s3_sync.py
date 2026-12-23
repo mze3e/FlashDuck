@@ -12,6 +12,11 @@ from .sync_base import SyncBase
 from .config import Config
 
 
+# Copies of queued writes go under this prefix. They are never downloaded: the
+# same rows are already in the partition files.
+PENDING_PREFIX = "_pending_writes/"
+
+
 class S3SyncManager(SyncBase):
     """Synchronize local files with an S3 bucket.
 
@@ -60,15 +65,18 @@ class S3SyncManager(SyncBase):
         if not bucket:
             raise ValueError("s3_bucket must be configured")
 
-        remote = set(self._list_bucket_objects(bucket))
-        previous = self._read_manifest(bucket)
-        uploaded = self._upload_pending(bucket)
-        remote.update(uploaded)
-
-        local = self._list_local_files()
+        remote = {
+            key
+            for key in self._list_bucket_objects(bucket)
+            if not key.startswith(PENDING_PREFIX)
+        }
         # Decided before any upload: an empty bucket is more likely wiped or new
         # than emptied on purpose, so nothing is deleted locally.
         may_delete = bool(remote)
+        previous = self._read_manifest(bucket)
+        uploaded = self._upload_pending(bucket)
+
+        local = self._list_local_files()
         deleted: List[str] = []
         for rel in sorted(local - remote):
             if rel in previous and may_delete:
@@ -110,8 +118,10 @@ class S3SyncManager(SyncBase):
         return path
 
     def _upload_file(self, bucket: str, path: str, key: str) -> None:
+        # The modified time decides which version of a row wins, so keep it.
+        metadata = {"mtime": repr(os.path.getmtime(path))}
         with open(path, "rb") as f:
-            self.s3.put_object(Bucket=bucket, Key=key, Body=f)
+            self.s3.put_object(Bucket=bucket, Key=key, Body=f, Metadata=metadata)
 
     def _upload_pending(self, bucket: str) -> List[str]:
         """Upload pending writes, removing each only after it is stored."""
@@ -122,7 +132,8 @@ class S3SyncManager(SyncBase):
         for root, _, files in os.walk(pending_dir):
             for name in files:
                 path = os.path.join(root, name)
-                key = os.path.relpath(path, pending_dir).replace(os.sep, "/")
+                relative = os.path.relpath(path, pending_dir).replace(os.sep, "/")
+                key = PENDING_PREFIX + relative
                 self._upload_file(bucket, path, key)
                 os.remove(path)
                 uploaded.append(key)
@@ -152,10 +163,13 @@ class S3SyncManager(SyncBase):
                 continue
             dest = self._local_path(key)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            body = self.s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+            response = self.s3.get_object(Bucket=bucket, Key=key)
             tmp = os.path.join(os.path.dirname(dest), f".tmp_{name}")
             with open(tmp, "wb") as f:
-                f.write(body)
+                f.write(response["Body"].read())
+            mtime = response.get("Metadata", {}).get("mtime")
+            if mtime:
+                os.utime(tmp, (float(mtime), float(mtime)))
             os.replace(tmp, dest)
             downloaded.append(key)
         return downloaded

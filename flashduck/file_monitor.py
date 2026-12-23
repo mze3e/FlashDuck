@@ -28,6 +28,8 @@ class FileMonitor:
         self._stop_event = threading.Event()
         self._last_file_list: Set[str] = set()
         self._cache_update_callbacks: List[Callable] = []
+        # Tables that the last load could not read completely.
+        self.failed_tables: Set[str] = set()
         
         # Ensure DB root directory exists
         Path(config.db_root).mkdir(parents=True, exist_ok=True)
@@ -69,11 +71,15 @@ class FileMonitor:
             return set()
     
     def load_and_cache_data(self) -> bool:
-        """Load data from partitioned files and update cache with deduplication"""
+        """Load data from partitioned files and update cache with deduplication.
+
+        Returns ``False`` if any file could not be read; see ``failed_tables``.
+        """
         with self.cache_manager.lock:
             return self._load_and_cache_data()
 
     def _load_and_cache_data(self) -> bool:
+        self.failed_tables = set()
         try:
             db_path = Path(self.config.db_root)
             if not db_path.exists():
@@ -119,6 +125,8 @@ class FileMonitor:
                     # Load all partition files for this table
                     for file_path in file_paths:
                         df = self._load_data_file(file_path)
+                        if df is None:
+                            self.failed_tables.add(table_name)
 
                         if df is not None and not df.empty:
                             # Add metadata columns
@@ -156,6 +164,7 @@ class FileMonitor:
                     
                 except Exception as e:
                     self.logger.error(f"Failed to load table '{table_name}': {e}")
+                    self.failed_tables.add(table_name)
                     continue
             
             # Remove tables that no longer have files
@@ -170,7 +179,7 @@ class FileMonitor:
             # Notify callbacks
             self._notify_cache_update()
 
-            return True
+            return not self.failed_tables
             
         except Exception as e:
             self.logger.error(f"Failed to load and cache data: {e}")

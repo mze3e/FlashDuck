@@ -6,7 +6,7 @@ packages = ["arrow-cpp", "glibcLocales", "openssl", "pkg-config"]
 
 [deployment]
 deploymentTarget = "autoscale"
-run = ["streamlit", "run", "example/app.py", "--server.port", "5000"]
+run = ["sh", "-c", "cd example && streamlit run app.py --server.port 5000"]
 
 [workflows]
 runButton = "Project"

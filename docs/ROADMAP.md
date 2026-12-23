@@ -21,6 +21,9 @@ Status: draft for review. Section 3 lists the proposals to agree or disagree wit
 
 ## 2. Where things stand
 
+This is the assessment made before Phase 0. Phase 0 fixes the data-loss and access
+defects listed here and adds tests for them.
+
 **approv** has a usable base: a UI-independent engine, a FastAPI backend, YAML forms
 and Streamlit pages. It stores data in SQLite, not DuckDB. It runs one active step at
 a time, has no tests, and has no SSO, timers, parallel steps or workflow versions.

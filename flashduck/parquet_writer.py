@@ -27,7 +27,8 @@ class ParquetWriter:
         
         # Parquet file path
         self.parquet_path = os.path.join(
-            config.db_root, 
+            config.db_root,
+            "consolidated",
             f"{config.table_name}.parquet"
         )
     
@@ -45,7 +46,8 @@ class ParquetWriter:
                     )
                     return False
             
-            with self._write_lock:
+            # Lock order: cache first. Refreshes call this while holding it.
+            with self.cache_manager.lock, self._write_lock:
                 # Load current snapshot
                 df = self.cache_manager.load_snapshot()
                 if df is None or df.empty:

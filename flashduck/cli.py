@@ -56,6 +56,13 @@ def start(ctx):
         sys.exit(1)
 
 
+def _load_or_exit(engine):
+    """Load the tables, stopping if any file could not be read."""
+    if not engine.force_refresh():
+        click.echo("❌ Some data files could not be read (see the log above)", err=True)
+        sys.exit(1)
+
+
 @cli.command()
 @click.argument('query')
 @click.option('--format', 'output_format', default='table', 
@@ -68,7 +75,7 @@ def sql(ctx, query, output_format):
     
     try:
         engine = FlashDuckEngine(config)
-        engine.force_refresh()
+        _load_or_exit(engine)
         result = engine.sql(query)
         
         if not result['success']:
@@ -230,7 +237,7 @@ def sample(ctx):
     
     try:
         engine = FlashDuckEngine(config)
-        engine.force_refresh()
+        _load_or_exit(engine)
         result = engine.get_sample_data(10)
         
         if not result['success']:
@@ -258,7 +265,7 @@ def export(ctx):
     
     try:
         engine = FlashDuckEngine(config)
-        engine.force_refresh()
+        _load_or_exit(engine)
         success = engine.write_parquet()
         
         if success:

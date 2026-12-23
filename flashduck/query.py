@@ -85,23 +85,32 @@ class QueryEngine:
         from .file_monitor import FileMonitor
 
         start = datetime.now()
-        if not Path(db_root).exists():
+
+        def failure(error: str) -> Dict[str, Any]:
             return {
                 "success": False,
-                "error": f"Database directory does not exist: {db_root}",
+                "error": error,
                 "rows": 0,
                 "columns": [],
                 "data": [],
                 "sql": sql,
                 "source": "direct_parquet",
             }
+
+        if not Path(db_root).is_dir():
+            return failure(f"Database directory does not exist: {db_root}")
         config = replace(self.config, db_root=db_root, file_format="parquet")
-        cache = CacheManager(config)
         try:
-            FileMonitor(config, cache).load_and_cache_data()
-            result = QueryEngine(config, cache).execute_sql(sql)
-        finally:
-            cache.close()
+            cache = CacheManager(config)
+            try:
+                if not FileMonitor(config, cache).load_and_cache_data():
+                    return failure("Some data files could not be read")
+                result = QueryEngine(config, cache).execute_sql(sql)
+            finally:
+                cache.close()
+        except Exception as e:
+            self.logger.error(f"Direct query failed: {e}")
+            return failure(str(e))
         result["source"] = "direct_parquet"
         result["query_time"] = (datetime.now() - start).total_seconds()
         return result

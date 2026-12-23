@@ -204,22 +204,30 @@ class FlashDuckEngine:
 
     def _current_table(self) -> Optional[pd.DataFrame]:
         table = self.config.table_name
-        if table not in self.cache_manager.get_table_names():
-            self.file_monitor.load_and_cache_data()
+        self._load_table(table, "Nothing was written")
         return self.cache_manager.load_table_snapshot(table)
+
+    def _load_table(self, table: str, outcome: str) -> None:
+        """Reload from disk and refuse to go on if part of ``table`` is unreadable."""
+        self.file_monitor.load_and_cache_data()
+        if table in self.file_monitor.failed_tables:
+            raise RuntimeError(f"{outcome}: table '{table}' could not be read completely")
 
     def _key_columns(self, current: Optional[pd.DataFrame], data: Dict[str, Any]) -> List[str]:
         table = self.config.table_name
         pk = self.config.table_primary_keys.get(table)
         if pk:
             return list(pk) if isinstance(pk, (list, tuple)) else [pk]
-        columns = list(data) + (list(current.columns) if current is not None else [])
-        for candidate in ("id", "key"):
-            if candidate in columns:
-                return [candidate]
-        if current is None:
-            return ["id"]  # a new table
-        raise ValueError(f"Cannot determine primary key for table '{table}'")
+        if current is None:  # a new table
+            return ["key"] if "key" in data and "id" not in data else ["id"]
+        # An existing table keeps its own key, whatever the new data contains.
+        key = next((c for c in ("id", "key") if c in current.columns), None)
+        if key is None or (key == "key" and "id" in data):
+            raise ValueError(
+                f"Cannot determine primary key for table '{table}'; "
+                "set it in the table configuration"
+            )
+        return [key]
 
     def _key_values(
         self,
@@ -251,8 +259,7 @@ class FlashDuckEngine:
         # The partition file is the durable record; the pending copy is the upload queue.
         self.file_monitor.write_partition(table, df)
         path = self.cache_manager._write_pending(table, df, op)
-        if not self.file_monitor.load_and_cache_data():
-            raise RuntimeError(f"Write saved but table '{table}' could not be reloaded")
+        self._load_table(table, "Write saved")
         return path
 
     def list_pending_writes(self) -> List[str]:

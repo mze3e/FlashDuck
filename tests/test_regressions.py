@@ -163,3 +163,88 @@ def test_reads_while_reloading(seeded):
     for thread in threads:
         thread.join()
     assert errors == []
+
+
+def test_refresh_and_export_do_not_deadlock(seeded):
+    engine = make_engine(seeded)
+    engine.force_refresh()
+
+    def repeat(action):
+        for _ in range(100):
+            action()
+
+    threads = [
+        threading.Thread(target=repeat, args=(f,), daemon=True)
+        for f in (engine.force_refresh, engine.write_parquet)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(t.is_alive() for t in threads)
+
+
+def test_wiped_bucket_with_a_pending_write_deletes_nothing(seeded, fake_s3):  # noqa: F811
+    manager = s3_manager(seeded)
+    manager.sync_once()
+    fake_s3.objects.clear()
+
+    make_engine(seeded).enqueue_upsert(1, {"name": "Anne"})
+    manager.sync_once()
+    assert (seeded / "users.parquet").exists()
+
+
+def test_queued_writes_never_become_tables(seeded, tmp_path_factory, fake_s3):  # noqa: F811
+    make_engine(seeded).enqueue_upsert(1, {"name": "Anne"})
+    s3_manager(seeded).sync_once()
+
+    restored = tmp_path_factory.mktemp("restored")
+    s3_manager(restored).sync_once()
+    for root in (seeded, restored):
+        engine = make_engine(root)
+        engine.force_refresh()
+        assert engine.cache_manager.get_table_names() == ["users"]
+        assert rows(engine) == [(1, "Anne", 30), (2, "Bo", 40)]
+
+
+def test_payload_cannot_change_the_primary_key(tmp_path):
+    pd.DataFrame({"key": ["a", "b"], "name": ["A", "B"]}).to_parquet(
+        tmp_path / "users.parquet", index=False
+    )
+    engine = make_engine(tmp_path)
+    with pytest.raises(ValueError, match="primary key"):
+        engine.enqueue_upsert("a", {"id": 99})
+    result = engine.sql("SELECT key, name FROM users ORDER BY key")
+    assert [(r["key"], r["name"]) for r in result["data"]] == [("a", "A"), ("b", "B")]
+
+
+def test_repeated_reads_do_not_add_rows(tmp_path):
+    pd.DataFrame({"note": ["x"]}).to_parquet(
+        tmp_path / "users_partition_1.parquet", index=False
+    )
+    for _ in range(3):
+        engine = make_engine(tmp_path)
+        engine.force_refresh()
+        engine.write_parquet()
+    assert engine.sql("SELECT COUNT(*) AS n FROM users")["data"][0]["n"] == 1
+
+
+def test_unreadable_file_fails_queries_and_writes(seeded):
+    (seeded / "users_partition_bad.parquet").write_bytes(b"not parquet")
+    engine = make_engine(seeded)
+    assert engine.force_refresh() is False
+    assert not engine.query_engine.execute_sql_direct_parquet(
+        "SELECT * FROM users", str(seeded)
+    )["success"]
+    before = sorted(seeded.glob("users_partition_*"))
+    with pytest.raises(RuntimeError, match="users"):
+        engine.enqueue_upsert(1, {"name": "Anne"})
+    assert sorted(seeded.glob("users_partition_*")) == before
+
+
+def test_direct_query_reports_a_bad_directory(seeded):
+    engine = make_engine(seeded)
+    result = engine.query_engine.execute_sql_direct_parquet(
+        "SELECT 1", str(seeded / "users.parquet")
+    )
+    assert not result["success"] and result["error"]
