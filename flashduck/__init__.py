@@ -1,27 +1,28 @@
-"""FlashDuck: High-performance data management using DuckDB."""
+"""FlashDuck: a small database on DuckLake, kept in a folder and copied to S3."""
 
-from .core import FlashDuckEngine
-from .cache import CacheManager
-from .query import QueryEngine
-from .parquet_writer import ParquetWriter
-from .file_monitor import FileMonitor
-from .config import Config
-from .sync_base import SyncBase
-from .local_drive_sync import LocalDriveSyncManager  # Default sync provider
-from .s3_sync import S3SyncManager
+from .errors import (
+    DivergedError,
+    FencedError,
+    FlashDuckError,
+    LockedError,
+    NotConfirmedError,
+    SchemaError,
+    UniqueError,
+    VersionConflictError,
+)
+from .store import Store, Transaction
 
-__version__ = "0.1.0"
-__author__ = "FlashDuck Contributors"
-__email__ = "ahmedmzl@gmail.com"
+__version__ = "1.0.0"
 
 __all__ = [
-    "FlashDuckEngine",
-    "CacheManager",
-    "QueryEngine",
-    "ParquetWriter",
-    "FileMonitor",
-    "Config",
-    "SyncBase",
-    "LocalDriveSyncManager",
-    "S3SyncManager",
+    "Store",
+    "Transaction",
+    "FlashDuckError",
+    "SchemaError",
+    "UniqueError",
+    "VersionConflictError",
+    "LockedError",
+    "FencedError",
+    "DivergedError",
+    "NotConfirmedError",
 ]

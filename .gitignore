@@ -10,10 +10,6 @@ venv/
 .streamlit/secrets.toml
 
 # Runtime data
-shared_db/
-!example/shared_db/
-example/shared_db/pending_writes/
-example/shared_db/*_partition_*
-*.rdb
+demo_data/
 *.db
 *.db.wal

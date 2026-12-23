@@ -21,6 +21,35 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[extensions,dev]"
       - run: flake8 flashduck tests example --count --select=E9,F63,F7,F82 --show-source --statistics
+      - run: pytest
+
+  # The same tests against a real S3-compatible server.
+  minio:
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID: flashduck
+      AWS_SECRET_ACCESS_KEY: flashduck-ci-only
+      AWS_DEFAULT_REGION: us-east-1
+      FLASHDUCK_TEST_S3_URL: s3://flashduck-test/ci
+      FLASHDUCK_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      FLASHDUCK_CRASH_ROUNDS: "25"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[extensions,dev]"
+      - name: Start MinIO
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o minio.conda https://conda.anaconda.org/conda-forge/linux-64/minio-server-2025.10.15.17.29.55-ha770c72_1.conda
+          echo "4de06c59e37080837f9c6c3b40f1eac87c4b8dbf2f693b453de721bbe3354b72  minio.conda" | sha256sum -c
+          unzip -q minio.conda
+          tar --zstd -xf pkg-*.tar.zst
+          MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+            nohup ./bin/minio server data --address 127.0.0.1:9000 > minio.log 2>&1 &
+          curl -sSf --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:9000/minio/health/live
+          python -c "import boto3; boto3.client('s3', endpoint_url='http://127.0.0.1:9000').create_bucket(Bucket='flashduck-test')"
       - run: pytest
