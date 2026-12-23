@@ -53,6 +53,11 @@ Measured with DuckDB 2.0.0 on a local disk, without S3, using 300 workflow-style
 | 3 threads changing one row, SQLite catalog | Hung until timeout | All writes must go through one queue |
 | Same test, DuckDB catalog | 31 saved, 14 rejected, none lost | Conflicts are detected and need a retry |
 
+Measured in Phase 1, with the S3 copy, against MinIO on the same machine (no real network
+delay): about 75 ms per save, 150 ms at the 95th percentile. Each save uploads the whole
+catalog, which stays near 300 KB over 800 saves and grows slowly, so `compact` should run
+regularly. AWS S3 has not been measured yet.
+
 DuckLake also has no unique keys, foreign keys or indexes. FlashDuck has to enforce
 rules such as "one user per email" inside its write queue.
 
@@ -212,7 +217,7 @@ needs only Phase 4 and can move forward; the other agent work benefits from Phas
 
 | Risk | Response |
 |---|---|
-| Save time with S3 copies is unmeasured | Measure first in Phase 1, before building on it. If too slow, batch saves or reconsider S2 |
+| Save time on AWS S3 is unmeasured | Fine against local MinIO; measure on AWS. If too slow, batch saves or reconsider S2 |
 | DuckLake is young and its gaps affect us | Keep it behind FlashDuck's API so approv never calls it directly |
 | Losing the catalog loses recent data | Versioned copies in S3, restore tests on every build |
 | Streamlit limits the designer | Form-based editing first; build a canvas component only if needed |
