@@ -8,6 +8,7 @@ import logging
 import tempfile
 from typing import Any, Dict, List, Optional
 from pathlib import Path
+import duckdb
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -145,19 +146,16 @@ def format_bytes(size: int) -> str:
 
 
 def validate_sql_readonly(sql: str) -> None:
-    """Validate that SQL is read-only (no DDL/DML)"""
-    sql_upper = sql.upper().strip()
-    
-    # List of forbidden keywords that indicate write operations
-    forbidden_keywords = [
-        'INSERT', 'UPDATE', 'DELETE', 'DROP', 'CREATE', 'ALTER', 
-        'TRUNCATE', 'REPLACE', 'MERGE', 'COPY', 'CALL', 'EXEC'
-    ]
-    
-    # Check if any forbidden keyword appears at the start of a statement
-    statements = [stmt.strip() for stmt in sql_upper.split(';') if stmt.strip()]
-    
+    """Raise ``ValueError`` unless every statement in ``sql`` is a SELECT."""
+    try:
+        statements = duckdb.extract_statements(sql)
+    except duckdb.Error as e:
+        raise ValueError(f"Invalid SQL: {e}") from e
     for statement in statements:
-        first_word = statement.split()[0] if statement.split() else ''
-        if first_word in forbidden_keywords:
-            raise ValueError(f"Write operation not allowed: {first_word}")
+        if statement.type != duckdb.StatementType.SELECT:
+            raise ValueError(f"Write operation not allowed: {statement.type.name}")
+
+
+def quote_identifier(name: str) -> str:
+    """Quote a table or column name for use in SQL."""
+    return '"' + name.replace('"', '""') + '"'

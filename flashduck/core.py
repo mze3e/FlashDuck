@@ -4,6 +4,8 @@ Core FlashDuck engine that orchestrates all components
 
 import logging
 import threading
+
+import pandas as pd
 from typing import Optional, Dict, Any, List, Callable
 from .config import Config
 from .cache import CacheManager
@@ -169,13 +171,96 @@ class FlashDuckEngine:
         """Write current cache to Parquet file"""
         return self.parquet_writer.write_parquet(force=True)
     
-    def enqueue_upsert(self, record_id: str, data: Dict[str, Any]) -> str:
-        """Apply upsert and queue pending write"""
-        return self.cache_manager.enqueue_upsert(record_id, data)
+    def enqueue_upsert(self, record_id: Any, data: Dict[str, Any]) -> str:
+        """Insert or update one record and queue it for upload.
 
-    def enqueue_delete(self, record_id: str) -> str:
-        """Apply delete and queue pending write"""
-        return self.cache_manager.enqueue_delete(record_id)
+        Fields that are not in ``data`` keep their current values. Returns the
+        path of the pending-write file.
+        """
+        with self.cache_manager.lock:
+            current = self._current_table()
+            keys = self._key_columns(current, data)
+            values = self._key_values(keys, record_id, current, data)
+
+            record: Dict[str, Any] = {}
+            if current is not None and all(k in current.columns for k in keys):
+                match = current
+                for key, value in values.items():
+                    match = match[match[key] == value]
+                if len(match):
+                    record = match.iloc[0].drop(labels=["_source_file", "_modified_time"], errors="ignore").to_dict()
+            record.update(data)
+            record.update(values)
+            return self._apply_write(pd.DataFrame([record]).convert_dtypes(), "upsert")
+
+    def enqueue_delete(self, record_id: Any) -> str:
+        """Delete one record and queue the delete marker for upload."""
+        with self.cache_manager.lock:
+            current = self._current_table()
+            keys = self._key_columns(current, {})
+            values = self._key_values(keys, record_id, current, {})
+            marker = pd.DataFrame([{**values, "_deleted": True}]).convert_dtypes()
+            return self._apply_write(marker, "delete")
+
+    def _current_table(self) -> Optional[pd.DataFrame]:
+        table = self.config.table_name
+        self._load_table(table, "Nothing was written")
+        return self.cache_manager.load_table_snapshot(table)
+
+    def _load_table(self, table: str, outcome: str) -> None:
+        """Reload from disk and refuse to go on if part of ``table`` is unreadable."""
+        self.file_monitor.load_and_cache_data()
+        if self.file_monitor.load_failed or table in self.file_monitor.failed_tables:
+            raise RuntimeError(f"{outcome}: table '{table}' could not be read completely")
+
+    def _key_columns(self, current: Optional[pd.DataFrame], data: Dict[str, Any]) -> List[str]:
+        table = self.config.table_name
+        pk = self.config.table_primary_keys.get(table)
+        if pk:
+            return list(pk) if isinstance(pk, (list, tuple)) else [pk]
+        if current is None:  # a new table
+            return ["key"] if "key" in data and "id" not in data else ["id"]
+        # An existing table keeps its own key, whatever the new data contains.
+        key = next((c for c in ("id", "key") if c in current.columns), None)
+        if key is None or (key == "key" and "id" in data):
+            raise ValueError(
+                f"Cannot determine primary key for table '{table}'; "
+                "set it in the table configuration"
+            )
+        return [key]
+
+    def _key_values(
+        self,
+        keys: List[str],
+        record_id: Any,
+        current: Optional[pd.DataFrame],
+        data: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Work out the key values, converted to the stored column types."""
+        if len(keys) == 1:
+            values = {keys[0]: data.get(keys[0], record_id)}
+        else:
+            values = {**(record_id if isinstance(record_id, dict) else {}), **data}
+            missing = [k for k in keys if k not in values]
+            if missing:
+                raise ValueError(f"Missing primary key values: {', '.join(missing)}")
+            values = {k: values[k] for k in keys}
+        if current is not None:
+            for key, value in values.items():
+                if key in current.columns and isinstance(value, str):
+                    if pd.api.types.is_integer_dtype(current[key].dtype):
+                        values[key] = int(value)
+                    elif pd.api.types.is_float_dtype(current[key].dtype):
+                        values[key] = float(value)
+        return values
+
+    def _apply_write(self, df: pd.DataFrame, op: str) -> str:
+        table = self.config.table_name
+        # The partition file is the durable record; the pending copy is the upload queue.
+        self.file_monitor.write_partition(table, df)
+        path = self.cache_manager._write_pending(table, df, op)
+        self._load_table(table, "Write saved")
+        return path
 
     def list_pending_writes(self) -> List[str]:
         """List pending write Parquet files"""

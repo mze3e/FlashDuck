@@ -18,18 +18,23 @@ class FakeS3Client:
 
     def __init__(self) -> None:
         self.objects: Dict[str, bytes] = {}
+        self.metadata: Dict[str, Dict[str, str]] = {}
 
     def list_objects_v2(self, Bucket, ContinuationToken=None):  # noqa: N802
         contents = [{"Key": k} for k in sorted(self.objects.keys())]
         return {"Contents": contents, "IsTruncated": False}
 
-    def put_object(self, Bucket, Key, Body):  # noqa: N802
+    def put_object(self, Bucket, Key, Body, Metadata=None):  # noqa: N802
+        self.metadata[Key] = Metadata or {}
         data = Body.read() if hasattr(Body, "read") else Body
         self.objects[Key] = data
         return {"ResponseMetadata": {"HTTPStatusCode": 200}}
 
     def get_object(self, Bucket, Key):  # noqa: N802
-        return {"Body": io.BytesIO(self.objects[Key])}
+        return {
+            "Body": io.BytesIO(self.objects[Key]),
+            "Metadata": self.metadata.get(Key, {}),
+        }
 
 
 @pytest.fixture
@@ -55,8 +60,9 @@ def test_s3_sync_cycle(tmp_path, fake_s3):
 
     # create pending upload
     (pending / "upload.txt").write_text("upload data")
-    # create stale file that should be deleted
+    # a file synced earlier and since removed from the bucket
     (db_root / "stale.txt").write_text("stale")
+    (db_root / ".flashduck_s3_manifest.json").write_text('{"bucket": ["stale.txt"]}')
 
     config = Config(
         db_root=str(db_root),
@@ -68,8 +74,8 @@ def test_s3_sync_cycle(tmp_path, fake_s3):
     mgr.start()
 
     # Upload occurred
-    assert fake_s3.objects["upload.txt"] == b"upload data"
-    assert "upload.txt" in mgr.upload_status()["uploaded"]
+    assert fake_s3.objects["_pending_writes/upload.txt"] == b"upload data"
+    assert "_pending_writes/upload.txt" in mgr.upload_status()["uploaded"]
 
     # Download occurred
     assert (db_root / "remote.txt").read_text() == "remote data"

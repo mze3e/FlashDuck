@@ -2,15 +2,16 @@
 DuckDB query engine for FlashDuck
 """
 
+from dataclasses import replace
 from datetime import datetime
-import json
 import logging
+from pathlib import Path
 from typing import Any, Dict
 import duckdb
 import pandas as pd
 from .cache import CacheManager
 from .config import Config
-from .utils import validate_sql_readonly, dataframe_to_arrow_ipc
+from .utils import validate_sql_readonly, dataframe_to_arrow_ipc, quote_identifier
 
 
 class QueryEngine:
@@ -20,10 +21,7 @@ class QueryEngine:
         self.config = config
         self.cache_manager = cache_manager
         self.logger = logging.getLogger(__name__)
-        # Share the in-memory DuckDB connection from the cache manager. All
-        # queries are validated to be read-only, so this shared connection is
-        # safe and avoids creating any local database files.
-        self.conn = self.cache_manager.conn
+        # Queries run on cursors of the cache, which has external access off.
     
     def execute_sql(self, sql: str) -> Dict[str, Any]:
         """Execute SQL query and return results"""
@@ -44,7 +42,7 @@ class QueryEngine:
                 }
 
             # Execute query using the shared DuckDB connection
-            result = self.conn.execute(sql).fetchdf()
+            result = self.cache_manager.cursor().execute(sql).fetchdf()
             run_time = datetime.now() - start_time
 
             # Format output based on configuration
@@ -59,7 +57,7 @@ class QueryEngine:
 
             final_time = datetime.now() - start_time
 
-            print(f"SQL Execution Times - Validate: {validate_time}, Run: {run_time}, Finalize: {final_time}")
+            self.logger.debug(f"SQL times - validate: {validate_time}, run: {run_time}, finalize: {final_time}")
 
             return {
                 "success": True,
@@ -83,197 +81,40 @@ class QueryEngine:
             }
     
     def execute_sql_direct_parquet(self, sql: str, db_root: str) -> Dict[str, Any]:
-        """Execute SQL query directly against parquet files with ranked deduplication"""
-        try:
-            import time
-            from pathlib import Path
-            
-            start_time = time.time()
-            
-            # Validate SQL is read-only
-            validate_sql_readonly(sql)
-            
-            db_path = Path(db_root)
-            if not db_path.exists():
-                return {
-                    "success": False,
-                    "error": f"Database directory does not exist: {db_root}",
-                    "rows": 0,
-                    "columns": [],
-                    "data": [],
-                    "sql": sql
-                }
-            
-            conn = duckdb.connect()
-            
-            try:
-                # Group parquet files by table name and create ranked views
-                parquet_files = list(db_path.glob("*.parquet"))
-                table_files = {}
-                
-                for file_path in parquet_files:
-                    filename = file_path.stem
-                    
-                    # Extract table name from partition filename or use as is
-                    if "_partition_" in filename:
-                        table_name = filename.split("_partition_")[0]
-                        print(f"Detected partitioned table: {table_name} from filename {filename}")
-                    else:
-                        table_name = filename
-                        print(f"Warning: No partition found in filename {filename}, using as table name")
-                    
-                    if table_name not in table_files:
-                        table_files[table_name] = []
-                    table_files[table_name].append(str(file_path))
-                
-                print(f"Found {len(table_files)} tables with parquet files: {list(table_files.keys())}")
-                
-                # For each table, create a view with ranked deduplication
-                for table_name, files in table_files.items():
-                    # Determine primary key for this table
-                    primary_key = self.config.table_primary_keys.get(table_name)
-                    if not primary_key:
-                        try:
-                            cols = [
-                                c[1]
-                                for c in conn.execute(
-                                    f"PRAGMA table_info(read_parquet('{files[0]}'))"
-                                ).fetchall()
-                            ]
-                            if 'id' in cols:
-                                primary_key = 'id'
-                            elif 'key' in cols:
-                                primary_key = 'key'
-                        except Exception:
-                            primary_key = None
-                    print(
-                        f"Using primary key '{primary_key}' for table '{table_name}'"
-                    )
+        """Execute SQL against a fresh load of the files in ``db_root``."""
+        from .file_monitor import FileMonitor
 
-                    if not primary_key:
-                        file_pattern = f"[{','.join(repr(f) for f in files)}]"
-                        conn.execute(
-                            f"CREATE OR REPLACE VIEW {table_name} AS SELECT * FROM read_parquet({file_pattern}, union_by_name=true)"
-                        )
-                        print(
-                            f"⚠️ No primary key for '{table_name}', created simple union view"
-                        )
-                        continue
-                    
-                    # Separate partition files from legacy files
-                    partition_files = [f for f in files if "_partition_" in f]
-                    legacy_files = [f for f in files if "_partition_" not in f]
-                    
-                    print(f"Partition files ({len(partition_files)}): {partition_files}")
-                    print(f"Legacy files ({len(legacy_files)}): {legacy_files}")
-                    
-                    if partition_files and legacy_files:
-                        # Both partition and legacy files - need to combine intelligently
-                        partition_pattern = f"[{','.join(repr(f) for f in partition_files)}]"
-                        legacy_pattern = f"[{','.join(repr(f) for f in legacy_files)}]"
-                        
-                        combined_sql = f"""
-                        CREATE OR REPLACE VIEW {table_name} AS
-                        WITH partition_data AS (
-                            SELECT * FROM (
-                                SELECT *,
-                                       ROW_NUMBER() OVER (PARTITION BY {primary_key} ORDER BY _modified_time DESC) as rn
-                                FROM read_parquet({partition_pattern}, union_by_name=true)
-                            ) ranked
-                            WHERE rn = 1
-                        ),
-                        legacy_data AS (
-                            SELECT *, 0.0 as _modified_time, 1 as rn
-                            FROM read_parquet({legacy_pattern}, union_by_name=true)
-                            WHERE {primary_key} NOT IN (SELECT {primary_key} FROM partition_data)
-                        )
-                        SELECT * FROM partition_data
-                        UNION ALL
-                        SELECT * FROM legacy_data
-                        """
-                        
-                        try:
-                            conn.execute(combined_sql)
-                            self.logger.debug(f"Created combined ranked view for table '{table_name}' from {len(partition_files)} partition files and {len(legacy_files)} legacy files")
-                            print(f"✅ Created combined ranked view for '{table_name}': {len(partition_files)} partition + {len(legacy_files)} legacy files")
-                        except Exception as e:
-                            # Fallback: simple union of all files
-                            file_pattern = f"[{','.join(repr(f) for f in files)}]"
-                            fallback_sql = f"CREATE OR REPLACE VIEW {table_name} AS SELECT * FROM read_parquet({file_pattern}, union_by_name=true)"
-                            conn.execute(fallback_sql)
-                            print(f"⚠️ Fallback: simple union for '{table_name}' (ranking failed: {e})")
-                    
-                    elif partition_files:
-                        # Only partition files - use ranking if _modified_time exists
-                        partition_pattern = f"[{','.join(repr(f) for f in partition_files)}]"
-                        
-                        ranked_sql = f"""
-                        CREATE OR REPLACE VIEW {table_name} AS
-                        SELECT * FROM (
-                            SELECT *,
-                                   ROW_NUMBER() OVER (PARTITION BY {primary_key} ORDER BY _modified_time DESC) as rn
-                            FROM read_parquet({partition_pattern}, union_by_name=true)
-                        ) ranked
-                        WHERE rn = 1
-                        """
-                        
-                        try:
-                            conn.execute(ranked_sql)
-                            print(f"✅ Created ranked view for '{table_name}' from {len(partition_files)} partition files")
-                        except Exception as e:
-                            # Fallback: simple read
-                            fallback_sql = f"CREATE OR REPLACE VIEW {table_name} AS SELECT * FROM read_parquet({partition_pattern}, union_by_name=true)"
-                            conn.execute(fallback_sql)
-                            print(f"⚠️ Fallback: simple read for '{table_name}' (ranking failed: {e})")
-                    
-                    elif legacy_files:
-                        # Only legacy files - simple read (no deduplication possible)
-                        legacy_pattern = f"[{','.join(repr(f) for f in legacy_files)}]"
-                        legacy_sql = f"CREATE OR REPLACE VIEW {table_name} AS SELECT * FROM read_parquet({legacy_pattern}, union_by_name=true)"
-                        conn.execute(legacy_sql)
-                        print(f"📋 Created legacy view for '{table_name}' from {len(legacy_files)} files (no ranking)")
-                # Execute the user's query
-                result = conn.execute(sql).fetchdf()
-                
-                query_time = time.time() - start_time
-                
-                # Format output based on configuration
-                if self.config.sql_output_format == "json":
-                    data = result.to_dict('records')
-                elif self.config.sql_output_format == "csv":
-                    data = result.to_csv(index=False)
-                elif self.config.sql_output_format == "arrow":
-                    data = dataframe_to_arrow_ipc(result).hex()  # Hex encode for JSON serialization
-                else:
-                    data = result.to_dict('records')  # Default to JSON
-                
-                return {
-                    "success": True,
-                    "rows": len(result),
-                    "columns": list(result.columns),
-                    "data": data,
-                    "sql": sql,
-                    "format": self.config.sql_output_format,
-                    "query_time": query_time,
-                    "source": "direct_parquet",
-                    "available_tables": list(table_files.keys())
-                }
-                
-            finally:
-                conn.close()
-                
-        except Exception as e:
-            self.logger.error(f"Direct parquet SQL execution failed: {e}")
+        start = datetime.now()
+
+        def failure(error: str) -> Dict[str, Any]:
             return {
                 "success": False,
-                "error": str(e),
+                "error": error,
                 "rows": 0,
                 "columns": [],
                 "data": [],
                 "sql": sql,
-                "source": "direct_parquet"
+                "source": "direct_parquet",
             }
-    
+
+        if not Path(db_root).is_dir():
+            return failure(f"Database directory does not exist: {db_root}")
+        config = replace(self.config, db_root=db_root, file_format="parquet")
+        try:
+            cache = CacheManager(config)
+            try:
+                if not FileMonitor(config, cache).load_and_cache_data():
+                    return failure("Some data files could not be read")
+                result = QueryEngine(config, cache).execute_sql(sql)
+            finally:
+                cache.close()
+        except Exception as e:
+            self.logger.error(f"Direct query failed: {e}")
+            return failure(str(e))
+        result["source"] = "direct_parquet"
+        result["query_time"] = (datetime.now() - start).total_seconds()
+        return result
+
     def get_table_info(self) -> Dict[str, Any]:
         """Get information about all cached tables"""
         try:
@@ -312,7 +153,7 @@ class QueryEngine:
     def get_sample_data(self, limit: int = 10, table_name: str = None) -> Dict[str, Any]:
         """Get sample data from tables"""
         if table_name:
-            sql = f"SELECT * FROM {table_name} LIMIT {limit}"
+            sql = f"SELECT * FROM {quote_identifier(table_name)} LIMIT {int(limit)}"
         else:
             # Get sample from all tables
             table_names = self.cache_manager.get_table_names()
@@ -328,7 +169,7 @@ class QueryEngine:
             # For "All Tables" view, just show first table with table info
             # UNION ALL would fail due to different schemas across tables
             first_table = table_names[0]
-            sql = f"SELECT '{first_table}' as _table_name, * FROM {first_table} LIMIT {limit}"
+            sql = f"SELECT '{first_table}' as _table_name, * FROM {quote_identifier(first_table)} LIMIT {int(limit)}"
         
         return self.execute_sql(sql)
     

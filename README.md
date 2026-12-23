@@ -1,7 +1,6 @@
 # 🚀 FlashDuck: Real-Time Data Sync & Query Engine
 ## ⚡ Flash-fast sync. Duck-simple queries.
 
-![FlashDuck Logo](https://via.placeholder.com/200x100/FF6B6B/FFFFFF?text=FlashDuck)
 
 **High-performance data management powered by DuckDB**
 
@@ -9,7 +8,7 @@ FlashDuck is a lightweight data management solution built on DuckDB. It keeps a 
 
 Real-time sync: Folder-based or application-level changes are captured and reflected in the DuckDB cache.
 
-Single-file Parquet consolidation: Updates are automatically consolidated into a clean Parquet file for durability and downstream use.
+Single-file Parquet consolidation: Updates are automatically consolidated into a clean Parquet file (`consolidated/<table>.parquet` in the database folder) for downstream use.
 
 Embedded queries: DuckDB runs SQL directly against the cached tables for sub-second analytics without batch ETL.
 
@@ -21,10 +20,12 @@ FlashDuck is designed for developers and analysts who want the simplicity of Duc
 
 ## Requirements
 
-- Python 3.8 or later
-- DuckDB 1.0.x (pinned below 1.1 for Python 3.8 compatibility)
-- Pandas 2.0 or later
-- PyArrow 8.0 or later
+- Python 3.11 or later
+- DuckDB 2.0
+
+## Status
+
+FlashDuck is being rebuilt as a DuckLake-based store. See the [roadmap](docs/ROADMAP.md).
 
 ## 🚀 Features
 
@@ -37,11 +38,26 @@ FlashDuck is designed for developers and analysts who want the simplicity of Duc
 - **CLI Interface**: Command-line tools for common operations
 - **Streamlit Demo**: Interactive web interface showcasing all features
 
-## 🏗️ Architecture
-![Architecture Diagram](https://via.placeholder.com/800x400/FF6B6B/FFFFFF?text=FlashDuck+Architecture+Diagram)
-
 ## 📦 Installation
 
 ```bash
-pip install flashduck
+git clone https://github.com/mze3e/FlashDuck
+cd FlashDuck
+pip install -e ".[demo,dev]"
+pytest
+cd example && streamlit run app.py
 ```
+
+## Writes and SQL
+
+`upsert` and `delete` are saved as partition files in the database folder, so they
+survive a restart. SQL is limited to `SELECT`, and queries cannot read files or
+reach the network.
+
+## S3
+
+`S3SyncManager` uploads pending writes and new files and downloads missing ones. A
+local file is deleted only after it was synced earlier and then removed from the
+bucket. Copies of queued writes are stored under `_pending_writes/` and are never
+downloaded; copies that earlier versions left at the top of the bucket are
+skipped.
