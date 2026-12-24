@@ -23,8 +23,9 @@ extensions = [
     "duckdb-extension-ducklake>=2.0,<2.1",
     "duckdb-extension-sqlite-scanner>=2.0,<2.1",
 ]
+cache = ["pyarrow>=14"]  # for Store.open(cache=True)
 demo = ["streamlit>=1.28"]
-dev = ["pytest>=8", "flake8>=7", "moto[server]>=5.0"]
+dev = ["pytest>=8", "pyarrow>=14", "flake8>=7", "moto[server]>=5.0"]
 
 [project.scripts]
 flashduck = "flashduck.cli:cli"

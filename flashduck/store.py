@@ -140,19 +140,61 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
+class _Cache:
+    """The current rows of every table, held in memory to answer reads.
+
+    A DuckLake query reads its catalog first, which costs milliseconds each
+    time. There is one writer, so a copy written alongside it stays right.
+    """
+
+    def __init__(self, lake: duckdb.DuckDBPyConnection):
+        self.conn = duckdb.connect(
+            config={"autoinstall_known_extensions": False, "autoload_known_extensions": False}
+        )
+        tables = lake.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_catalog = 'lake'"
+        ).fetchall()
+        for (table,) in tables:
+            columns = lake.execute(f"DESCRIBE {_quote(table)}").fetchall()
+            definitions = ", ".join(f"{_quote(c[0])} {c[1]}" for c in columns)
+            self.conn.execute(f"CREATE TABLE {_quote(table)} ({definitions})")
+            rows = lake.sql(f"SELECT * FROM {_quote(table)}").to_arrow_table()
+            self.conn.register("_flashduck_loading", rows)
+            self.conn.execute(f"INSERT INTO {_quote(table)} SELECT * FROM _flashduck_loading")
+            self.conn.unregister("_flashduck_loading")
+        self.conn.execute("SET TimeZone = 'UTC'")
+        self.conn.execute("SET enable_external_access = false")
+        self.conn.execute("SET lock_configuration = true")
+        self._local = threading.local()
+
+    def reader(self) -> duckdb.DuckDBPyConnection:
+        """This thread's cursor. It sees what was committed, whatever a writer is doing."""
+        cursor = getattr(self._local, "cursor", None)
+        if cursor is None:
+            cursor = self._local.cursor = self.conn.cursor()
+        return cursor
+
+
 class Transaction:
     """Reads and writes that are saved together or not at all."""
 
-    def __init__(self, conn: duckdb.DuckDBPyConnection):
+    def __init__(self, conn: duckdb.DuckDBPyConnection, cache: duckdb.DuckDBPyConnection | None = None):
         self._conn = conn
+        self._cache = cache
+        self._reads = conn if cache is None else cache
         self._specs: dict[str, dict] = {}
+
+    def _write(self, sql: str, params: list | None = None) -> None:
+        self._conn.execute(sql, params)
+        if self._cache is not None:
+            self._cache.execute(sql, params)
 
     # Schema
 
     def spec(self, table: str) -> dict:
         _check_name(table)
         if table not in self._specs:
-            found = self._conn.execute(
+            found = self._reads.execute(
                 f"SELECT spec FROM {TABLES} WHERE name = ?", [table]
             ).fetchall()
             if not found:
@@ -161,7 +203,7 @@ class Transaction:
         return self._specs[table]
 
     def tables(self) -> list[str]:
-        return [r[0] for r in self._conn.execute(f"SELECT name FROM {TABLES} ORDER BY name").fetchall()]
+        return [r[0] for r in self._reads.execute(f"SELECT name FROM {TABLES} ORDER BY name").fetchall()]
 
     def create_table(
         self,
@@ -183,9 +225,9 @@ class Transaction:
             f"{_quote(c)} {t}{' NOT NULL' if c in key else ''}" for c, t in columns.items()
         ]
         definitions.append(f"{_quote(VERSION)} BIGINT NOT NULL")
-        self._conn.execute(f"CREATE TABLE {_quote(name)} ({', '.join(definitions)})")
+        self._write(f"CREATE TABLE {_quote(name)} ({', '.join(definitions)})")
         spec = {"columns": columns, "key": key, "unique": groups}
-        self._conn.execute(f"INSERT INTO {TABLES} VALUES (?, ?)", [name, json.dumps(spec)])
+        self._write(f"INSERT INTO {TABLES} VALUES (?, ?)", [name, json.dumps(spec)])
         self._specs[name] = spec
 
     def add_column(self, table: str, column: str, kind: str) -> None:
@@ -194,20 +236,20 @@ class Transaction:
         kind = _check_type(kind)
         if column in spec["columns"]:
             raise SchemaError(f"{table!r} already has a column {column!r}")
-        self._conn.execute(f"ALTER TABLE {_quote(table)} ADD COLUMN {_quote(column)} {kind}")
+        self._write(f"ALTER TABLE {_quote(table)} ADD COLUMN {_quote(column)} {kind}")
         spec["columns"][column] = kind
-        self._conn.execute(f"UPDATE {TABLES} SET spec = ? WHERE name = ?", [json.dumps(spec), table])
+        self._write(f"UPDATE {TABLES} SET spec = ? WHERE name = ?", [json.dumps(spec), table])
 
     # Reading
 
     def query(self, sql: str, params: list | None = None) -> list[dict]:
-        _check_select(self._conn, sql)
-        return _rows(self._conn.execute(sql, params))
+        _check_select(self._reads, sql)
+        return _rows(self._reads.execute(sql, params))
 
     def get(self, table: str, key: Any) -> dict | None:
         spec = self.spec(table)
         where, params = self._match(spec, key)
-        found = _rows(self._conn.execute(f"SELECT * FROM {_quote(table)} WHERE {where}", params))
+        found = _rows(self._reads.execute(f"SELECT * FROM {_quote(table)} WHERE {where}", params))
         if not found:
             return None
         row = found[0]
@@ -234,7 +276,7 @@ class Transaction:
         marks = ", ".join(f"?::{spec['columns'][c]}" for c in names)
         for start in range(0, len(rows), CHUNK):
             chunk = rows[start:start + CHUNK]
-            self._conn.execute(
+            self._write(
                 f"INSERT INTO {_quote(table)} ({', '.join(map(_quote, [*names, VERSION]))}) VALUES "
                 + ", ".join([f"({marks}, 1)"] * len(chunk)),
                 [row.get(c) for row in chunk for c in names],
@@ -257,7 +299,7 @@ class Transaction:
             if set(group) & set(changes):
                 self._check_unique(table, spec, group, [merged], skip=(where, params))
         assignments = ", ".join(f"{_quote(c)} = ?::{spec['columns'][c]}" for c in changes)
-        self._conn.execute(
+        self._write(
             f"UPDATE {_quote(table)} SET {assignments}, {_quote(VERSION)} = {int(version)} WHERE {where}",
             [*changes.values(), *params],
         )
@@ -267,13 +309,13 @@ class Transaction:
         spec = self.spec(table)
         self._current(table, spec, key, expected_version)
         where, params = self._match(spec, key)
-        self._conn.execute(f"DELETE FROM {_quote(table)} WHERE {where}", params)
+        self._write(f"DELETE FROM {_quote(table)} WHERE {where}", params)
 
     # Helpers
 
     def _current(self, table, spec, key, expected_version) -> dict:
         where, params = self._match(spec, key)
-        found = _rows(self._conn.execute(f"SELECT * FROM {_quote(table)} WHERE {where}", params))
+        found = _rows(self._reads.execute(f"SELECT * FROM {_quote(table)} WHERE {where}", params))
         if not found:
             raise VersionConflictError(f"No row {key!r} in {table!r}")
         if expected_version is not None and found[0][VERSION] != expected_version:
@@ -316,7 +358,7 @@ class Transaction:
             params = [value for row in chunk for value in row]
             if len(values) > 1:
                 # Compare as the database would, so 1 and '1' count as equal.
-                duplicated = self._conn.execute(
+                duplicated = self._reads.execute(
                     f"SELECT {', '.join(names)} FROM {source} GROUP BY ALL HAVING count(*) > 1", params
                 ).fetchall()
                 if duplicated:
@@ -326,7 +368,7 @@ class Transaction:
             if skip:
                 source_table = f"(SELECT * FROM {source_table} WHERE NOT ({skip[0]}))"
                 params = [*skip[1], *params]
-            if self._conn.execute(
+            if self._reads.execute(
                 f"SELECT 1 FROM {source_table} AS t JOIN {source} ON {on} LIMIT 1", params
             ).fetchall():
                 raise UniqueError(f"{table!r} already has that {label}")
@@ -355,12 +397,17 @@ class Store:
         read_only: bool = False,
         take_over: bool = False,
         lock_ttl: float = 60.0,
+        cache: bool = False,
     ) -> "Store":
         """Open or create the store in ``path``.
 
         ``remote`` is ``s3://bucket/prefix`` or a folder, and is remembered in
         the store's settings. Opening an empty folder against a remote that
         holds a store restores it first.
+
+        ``cache=True`` keeps the current rows in memory and reads from there,
+        for programs that read often and whose data fits. It does not apply to
+        a read-only store.
         """
         if durability not in ("sync", "async"):
             raise ValueError("durability must be 'sync' or 'async'")
@@ -376,7 +423,8 @@ class Store:
         self._db_lock = threading.RLock()
         self._publish_lock = threading.Lock()
         self._in_transaction: int | None = None
-        self._writer = self._reader = None
+        self._writer = self._reader = self._cache = None
+        self._cached = cache and not read_only
         self._file_lock = self._remote_lock = self._publisher = None
         self._thread = None
         self._stop = threading.Event()
@@ -438,6 +486,8 @@ class Store:
             if MIGRATIONS not in existing:
                 tx._conn.execute(f"CREATE TABLE {MIGRATIONS} (id VARCHAR, applied_at TIMESTAMPTZ)")
         self._reader = _connect(path, read_only=True)
+        if self._cached:
+            self._cache = _Cache(self._writer)
 
         if self.remote is not None:
             if latest and latest["writer"] == state["writer"] and latest["snapshot_id"] > self._snapshot_id():
@@ -470,10 +520,10 @@ class Store:
 
     def _release(self) -> None:
         self._stop.set()
-        for conn in (self._reader, self._writer):
+        for conn in (self._reader, self._writer, self._cache.conn if self._cache else None):
             if conn is not None:
                 conn.close()
-        self._reader = self._writer = self._publisher = None
+        self._reader = self._writer = self._publisher = self._cache = None
         if self._remote_lock:
             self._remote_lock.release()
             self._remote_lock = None
@@ -514,17 +564,28 @@ class Store:
     @contextmanager
     def _transaction_locked(self):
         self._in_transaction = threading.get_ident()
+        cache = None if self._cache is None else self._cache.conn
         try:
             self._writer.execute("BEGIN TRANSACTION")
+            if cache is not None:
+                cache.execute("BEGIN TRANSACTION")
             try:
-                yield Transaction(self._writer)
+                yield Transaction(self._writer, cache)
                 self._writer.execute("COMMIT")
             except BaseException:
-                try:
-                    self._writer.execute("ROLLBACK")
-                except duckdb.Error:
-                    pass  # A failed commit has already rolled back.
+                for conn in (self._writer, cache):
+                    try:
+                        if conn is not None:
+                            conn.execute("ROLLBACK")
+                    except duckdb.Error:
+                        pass  # A failed commit has already rolled back.
                 raise
+            if cache is not None:
+                try:
+                    cache.execute("COMMIT")
+                except duckdb.Error:
+                    log.warning("Reloading the cache after a failed commit to it", exc_info=True)
+                    self._cache = _Cache(self._writer)
         finally:
             self._in_transaction = None
 
@@ -551,7 +612,7 @@ class Store:
             with self.transaction() as tx:
                 if not tx.query(f"SELECT 1 FROM {MIGRATIONS} WHERE id = ?", [name]):
                     change(tx)
-                    tx._conn.execute(f"INSERT INTO {MIGRATIONS} VALUES (?, now())", [name])
+                    tx._write(f"INSERT INTO {MIGRATIONS} VALUES (?, ?)", [name, datetime.now(timezone.utc)])
                     applied.append(name)
         return applied
 
@@ -566,27 +627,44 @@ class Store:
                 raise FlashDuckError("The store is closed")
             yield self._reader
 
+    @contextmanager
+    def _current_rows(self):
+        """For reads of what is saved now, not of history."""
+        if self._cache is None:
+            with self._reading() as conn:
+                yield conn
+            return
+        if self._in_transaction == threading.get_ident():
+            raise FlashDuckError("Inside a transaction, read through it")
+        yield self._cache.reader()
+
     def query(self, sql: str, params: list | None = None) -> list[dict]:
         """Run one SELECT. It cannot change data or read other files."""
-        with self._reading() as conn:
+        with self._current_rows() as conn:
             _check_select(conn, sql)
             return _rows(conn.execute(sql, params))
 
     def query_df(self, sql: str, params: list | None = None):
-        with self._reading() as conn:
+        with self._current_rows() as conn:
             _check_select(conn, sql)
             return conn.execute(sql, params).df()
 
     def get(self, table: str, key) -> dict | None:
-        with self._reading() as conn:
-            return Transaction(conn).get(table, key)
+        with self._current_rows() as conn:
+            if self._cache is None:  # The lock keeps the table as it is meanwhile.
+                return Transaction(conn).get(table, key)
+            conn.execute("BEGIN TRANSACTION")  # Its columns and its row, as of one moment.
+            try:
+                return Transaction(conn).get(table, key)
+            finally:
+                conn.execute("ROLLBACK")
 
     def tables(self) -> list[str]:
-        with self._reading() as conn:
+        with self._current_rows() as conn:
             return Transaction(conn).tables()
 
     def schema(self, table: str) -> dict:
-        with self._reading() as conn:
+        with self._current_rows() as conn:
             return Transaction(conn).spec(table)
 
     def history(self, table: str, key) -> list[dict]:

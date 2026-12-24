@@ -135,6 +135,17 @@ API calls, agents ──────┘                                         
 
 Size is relative effort. Each phase ends with something usable.
 
+| Phase | State |
+|---|---|
+| 0 to 3 | Merged (FlashDuck #27, approv #7 and #8) |
+| 4 | Merged (approv #9). The worker runs as a thread of the API process, which keeps one writer. Service calls are made at least once and carry an `Idempotency-Key` |
+| 5 | Merged (approv #10) |
+| 6 | Merged (approv #11) |
+| 7 | In progress |
+| 8 | Not started |
+
+Still unverified: AWS S3, a real Entra tenant, a real mail server and calls to a live AI model.
+
 ### Phase 0: Make both projects safe to build on (small)
 - Fix permission, audit and data-loss defects; add regression tests for each.
 - approv: add tests and CI. FlashDuck: add a licence file, `.gitignore` and one package
