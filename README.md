@@ -1,23 +1,54 @@
-# FlashDuck
+<div align="center">
 
-A small database with no server: [DuckLake](https://ducklake.select) tables in a
-folder, copied to S3, queried with SQL.
+# 🦆 FlashDuck
 
-It is built for applications with modest write volume that must not lose data,
-such as the [approv](https://github.com/mze3e/approv) workflow system.
+**A small database with no server: DuckLake tables in a folder, copied to S3, queried with SQL.**
+
+[![Tests](https://github.com/mze3e/FlashDuck/actions/workflows/python-package.yml/badge.svg)](https://github.com/mze3e/FlashDuck/actions/workflows/python-package.yml)
+[![CodeQL](https://github.com/mze3e/FlashDuck/actions/workflows/codeql.yml/badge.svg)](https://github.com/mze3e/FlashDuck/actions/workflows/codeql.yml)
+[![PyPI](https://img.shields.io/pypi/v/flashduck)](https://pypi.org/project/flashduck/)
+[![Python](https://img.shields.io/pypi/pyversions/flashduck)](https://pypi.org/project/flashduck/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/mze3e/FlashDuck/blob/main/LICENSE)
+
+[Documentation](https://mze3e.github.io/FlashDuck/) ·
+[Getting started](https://mze3e.github.io/FlashDuck/getting-started/) ·
+[API](https://mze3e.github.io/FlashDuck/api/) ·
+[Changelog](https://github.com/mze3e/FlashDuck/blob/main/CHANGELOG.md)
+
+</div>
+
+FlashDuck is for applications with modest write volume that must not lose data.
+It keeps [DuckLake](https://ducklake.select) tables on local disk, copies every
+save to S3 (or another folder), and lets you query them with DuckDB SQL. There is
+nothing to run, patch or back up separately. It is the storage behind the
+[approv](https://github.com/mze3e/approv) workflow engine.
+
+```mermaid
+flowchart LR
+  app[Your application] -->|insert / update| store[(FlashDuck<br/>local folder)]
+  app -->|SQL| store
+  store -->|every save| s3[(S3 bucket<br/>or folder)]
+  s3 -.->|restore| new[(New server)]
+```
+
+## Features
+
+- **SQL over your data**, including history: every change to a row is kept.
+- **Safe saves.** A save returns once it is in S3, and a restore checks every file's checksum.
+- **One writer, enforced.** A second process or server is refused, not merged.
+- **Keys, unique values and optimistic locking**, which DuckLake itself does not offer.
+- **Transactions and migrations** across several tables.
+- **Optional in-memory cache** for reads of about a millisecond.
+- **A command line** for import, SQL, backup, restore and health checks.
 
 ## Install
 
 Python 3.11 or later.
 
 ```bash
-pip install -e ".[extensions]"
+pip install "flashduck[extensions]"
 flashduck doctor
 ```
-
-`[extensions]` installs the DuckDB extensions from PyPI. Without it, DuckDB
-downloads them from `extensions.duckdb.org` on first use. To supply the files
-yourself, set `FLASHDUCK_EXTENSION_DIR`.
 
 ## Use
 
@@ -44,20 +75,6 @@ with Store.open("data", "s3://my-bucket/app") as store:
     store.history("cases", 1)  # every change to this row
 ```
 
-| Call | What it does |
-|---|---|
-| `insert`, `update`, `delete`, `get` | Change or read rows by key. Every row has a `_version` |
-| `transaction()` | Several reads and writes as one save |
-| `query`, `query_df` | One `SELECT`. It cannot change data or read other files |
-| `history` | Changes to one row |
-| `migrate` | Apply schema changes once each |
-| `backup`, `Store.restore` | Copy to another folder or bucket, and rebuild from it |
-| `compact` | Shrink the store and drop history older than 30 days |
-
-Keys and unique values are checked by FlashDuck, because DuckLake has no such
-constraints. Pass `expected_version` to refuse a change to a row that someone
-else changed first (`VersionConflictError`).
-
 ## Command line
 
 ```bash
@@ -65,79 +82,26 @@ flashduck init data --remote s3://my-bucket/app
 flashduck import data people.csv --table people --key id
 flashduck sql data "SELECT * FROM people"
 flashduck backup data /mnt/backups/app
-flashduck copies s3://my-bucket/app
 flashduck restore new-folder s3://my-bucket/app
-flashduck compact data
-flashduck doctor --remote s3://my-bucket/app
 ```
 
-## How data stays safe
+## Is it for you?
 
-- One process writes to a store. A second process on the same folder, or a
-  second server on the same bucket path, is refused.
-- By default a save returns only after it is in S3. If the upload fails you get
-  `NotConfirmedError`: the change is saved on this machine, so **do not repeat
-  it**; it is uploaded with the next save or `flush()`.
-- `durability="async"` uploads in the background. Saves are faster, and losing
-  the machine can lose the last few seconds.
-- A restore checks every file against its recorded checksum.
-- S3 keeps the newest 50 copies plus the last copy of each of 30 days.
+| Good fit | Poor fit |
+|---|---|
+| Internal tools, workflows, admin apps | Many servers writing at once |
+| Hundreds of users, a few saves a second | Thousands of saves a second |
+| "No database to look after" | Data far larger than one disk |
+| SQL reporting over the same data | Sub-millisecond writes |
 
-After a server is killed, its lock on the bucket lasts 60 seconds. The same
-folder can reopen at once. A different machine must wait, or run
-`flashduck unlock s3://...` once you are sure the old one has stopped.
+A save takes about 75 ms with S3 emulated on the same machine, plus your real
+network. See [performance and limits](https://mze3e.github.io/FlashDuck/operations/).
 
-## S3 and compatible services
+## Contributing
 
-Credentials and region come from the usual AWS settings. For other services pass
-`--endpoint-url` (or `endpoint_url=`). The service must support conditional
-writes; `flashduck doctor --remote` checks that. Turning on bucket encryption is
-recommended: FlashDuck does not encrypt files itself.
+See [CONTRIBUTING.md](https://github.com/mze3e/FlashDuck/blob/main/CONTRIBUTING.md).
+Report security problems [privately](https://github.com/mze3e/FlashDuck/blob/main/SECURITY.md).
 
-## Save time
+## License
 
-Measured on one machine with MinIO running locally, so without real network
-delay: about 75 ms per save (150 ms at the 95th percentile) for two-row saves.
-Expect S3 round trips to add to that. Without a remote, about 60 ms.
-
-## Reading often
-
-Every query reads the DuckLake catalog first, which costs a few milliseconds
-(about 10 on the machine this was measured on). A program that reads many times
-per request can keep the current rows in memory instead:
-
-```python
-store = Store.open("data", cache=True)   # pip install "flashduck[cache]"
-```
-
-`query`, `query_df`, `get` and reads inside a transaction then come from memory,
-where the same lookups took about 1 ms, and readers no longer wait for a save in
-progress. Saves are written to both and cost the same. `history` still reads the
-store. The data has to fit in memory, it is loaded when the store opens, and
-queries cannot use the `lake.` prefix.
-
-## Limits
-
-- One writer. Saves run one at a time.
-- Small saves live in the catalog until `compact` moves them into data files.
-  Each save uploads the catalog, so run `compact` regularly (daily is plenty).
-- A query may see a change that is still uploading.
-
-## Upgrading from 0.1
-
-Version 1.0 replaces the file-watching engine. `FlashDuckEngine`, the folder
-monitor and the old sync classes are gone. Load existing files with
-`flashduck import`.
-
-## Develop
-
-```bash
-pip install -e ".[extensions,dev]"
-pytest
-```
-
-S3 tests use an in-process stand-in unless `FLASHDUCK_TEST_S3_URL` (and, for
-services other than AWS, `FLASHDUCK_TEST_S3_ENDPOINT`) name a real one.
-`FLASHDUCK_CRASH_ROUNDS` sets how many times the crash test kills the writer.
-
-A browser demo: `pip install -e ".[demo]" && streamlit run example/app.py`.
+[MIT](https://github.com/mze3e/FlashDuck/blob/main/LICENSE) © Ahmed Muzammil
