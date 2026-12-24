@@ -1,0 +1,35 @@
+site_name: FlashDuck
+site_description: A small database on DuckLake, kept in a folder and copied to S3
+site_url: https://mze3e.github.io/FlashDuck/
+repo_url: https://github.com/mze3e/FlashDuck
+repo_name: mze3e/FlashDuck
+theme:
+  name: material
+  features: [content.code.copy, navigation.sections, search.suggest]
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: amber
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: amber
+      toggle: {icon: material/weather-sunny, name: Light mode}
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: ["."]
+markdown_extensions:
+  - admonition
+  - tables
+  - pymdownx.superfences
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - How data stays safe: safety.md
+  - Performance and limits: operations.md
+  - Command line: cli.md
+  - API reference: api.md
+  - Roadmap: ROADMAP.md
