@@ -142,8 +142,7 @@ Size is relative effort. Each phase ends with something usable.
 | 5 | Merged (approv #10) |
 | 6 | Merged (approv #11) |
 | 7 | Merged (approv #12) |
-| 8 | In progress |
-| 8 | Not started |
+| 8 | Merged (approv #13; FlashDuck #28, #29). Not done: BPMN import/export, and publishing FlashDuck to PyPI |
 
 Still unverified: AWS S3, a real Entra tenant, a real mail server and calls to a live AI model.
 
