@@ -141,7 +141,8 @@ Size is relative effort. Each phase ends with something usable.
 | 4 | Merged (approv #9). The worker runs as a thread of the API process, which keeps one writer. Service calls are made at least once and carry an `Idempotency-Key` |
 | 5 | Merged (approv #10) |
 | 6 | Merged (approv #11) |
-| 7 | In progress |
+| 7 | Merged (approv #12) |
+| 8 | In progress |
 | 8 | Not started |
 
 Still unverified: AWS S3, a real Entra tenant, a real mail server and calls to a live AI model.
