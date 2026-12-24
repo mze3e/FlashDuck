@@ -159,9 +159,9 @@ class _Cache:
             definitions = ", ".join(f"{_quote(c[0])} {c[1]}" for c in columns)
             self.conn.execute(f"CREATE TABLE {_quote(table)} ({definitions})")
             rows = lake.sql(f"SELECT * FROM {_quote(table)}").to_arrow_table()
-            self.conn.register("loading", rows)
-            self.conn.execute(f"INSERT INTO {_quote(table)} SELECT * FROM loading")
-            self.conn.unregister("loading")
+            self.conn.register("_flashduck_loading", rows)
+            self.conn.execute(f"INSERT INTO {_quote(table)} SELECT * FROM _flashduck_loading")
+            self.conn.unregister("_flashduck_loading")
         self.conn.execute("SET TimeZone = 'UTC'")
         self.conn.execute("SET enable_external_access = false")
         self.conn.execute("SET lock_configuration = true")
@@ -520,7 +520,7 @@ class Store:
 
     def _release(self) -> None:
         self._stop.set()
-        for conn in (self._reader, self._writer):
+        for conn in (self._reader, self._writer, self._cache.conn if self._cache else None):
             if conn is not None:
                 conn.close()
         self._reader = self._writer = self._publisher = self._cache = None
@@ -612,7 +612,7 @@ class Store:
             with self.transaction() as tx:
                 if not tx.query(f"SELECT 1 FROM {MIGRATIONS} WHERE id = ?", [name]):
                     change(tx)
-                    tx._write(f"INSERT INTO {MIGRATIONS} VALUES (?, now())", [name])
+                    tx._write(f"INSERT INTO {MIGRATIONS} VALUES (?, ?)", [name, datetime.now(timezone.utc)])
                     applied.append(name)
         return applied
 
@@ -651,7 +651,13 @@ class Store:
 
     def get(self, table: str, key) -> dict | None:
         with self._current_rows() as conn:
-            return Transaction(conn).get(table, key)
+            if self._cache is None:  # The lock keeps the table as it is meanwhile.
+                return Transaction(conn).get(table, key)
+            conn.execute("BEGIN TRANSACTION")  # Its columns and its row, as of one moment.
+            try:
+                return Transaction(conn).get(table, key)
+            finally:
+                conn.execute("ROLLBACK")
 
     def tables(self) -> list[str]:
         with self._current_rows() as conn:

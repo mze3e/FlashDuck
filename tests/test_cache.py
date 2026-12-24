@@ -100,3 +100,22 @@ def test_a_migration_runs_once_with_a_cache(tmp_path):
         assert store.migrate(steps) == []
     with Store.open(tmp_path / "s", cache=True) as store:
         assert store.migrate(steps) == []
+
+
+def test_any_table_name_can_be_cached(tmp_path):
+    with Store.open(tmp_path / "s", cache=True) as store:
+        store.create_table("loading", {"id": "INTEGER"}, "id")
+        store.insert("loading", {"id": 1})
+    with Store.open(tmp_path / "s", cache=True) as store:
+        assert store.query("SELECT id FROM loading") == [{"id": 1}]
+
+
+def test_a_migration_time_is_the_same_after_reopening(tmp_path):
+    ask = "SELECT applied_at FROM _flashduck_migrations"
+    with Store.open(tmp_path / "s", cache=True) as store:
+        store.migrate([("one", lambda tx: None)])
+        with store.transaction() as tx:
+            before = tx.query(ask)
+    with Store.open(tmp_path / "s", cache=True) as store:
+        with store.transaction() as tx:
+            assert tx.query(ask) == before
