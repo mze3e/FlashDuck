@@ -1,2 +1,2 @@
-mkdocs-material>=9.5,<10
-mkdocstrings[python]>=0.26
+mkdocs-material>=9.8.3,<10
+mkdocstrings[python]>=1.0.8
